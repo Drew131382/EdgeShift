@@ -71,8 +71,10 @@ enum DisplayModeChecks {
         expect(mixed.arrangement?.displays.map(\.id) == [1, 3], "混合模式排除复制屏幕")
         expect(mixed.arrangement?.number(for: 3) == 3, "混合模式编号与选择器一致")
         expect(mixed.selection(preserving: 3) == 3, "保留仍连接的选择")
+        expect(mixed.selection(preserving: 1) == 1, "支持保留主屏选择")
         expect(mixed.selection(preserving: 99) == 2, "断开的选择回退到首块副屏")
-        expect(topology([display(1)]).selection(preserving: 2) == 0, "没有副屏时清空选择")
+        expect(topology([display(1)]).selection(preserving: 2) == 1, "单屏时选中唯一显示器以便调整设置")
+        expect(topology([]).selection(preserving: 2) == 0, "无显示器时清空选择")
         expect(topology([display(1), display(2, active: false)]).arrangement == nil, "非活动屏幕不参与排列")
         expect(topology([display(2)]).arrangement == nil, "主屏缺失时不生成排列快照")
         let source = topology([display(1), display(2), display(3, source: 2)])
@@ -244,7 +246,10 @@ enum DisplayModeChecks {
                              display(3, origin: CGPoint(x: 1920, y: 0))], mainID: 2)
         model.refresh()
         expect(!model.isChangingDisplays && model.topology?.mainID == 2, "系统回读确认新主屏")
-        expect(model.snapshot?.mainID == 2 && model.manualDisplayID == 1 && model.canArrangeSelectedDisplay,
+        expect(model.snapshot?.mainID == 2 && model.manualDisplayID == 2 && model.isSelectedMainDisplay && !model.canArrangeSelectedDisplay,
+               "切换主屏后保持选中当前正在配置的屏幕")
+        model.selectDisplay(1)
+        expect(model.manualDisplayID == 1 && !model.isSelectedMainDisplay && model.canArrangeSelectedDisplay,
                "原主屏成为可选择和排列的副屏")
         expect(model.notice?.contains("原主屏现为副屏") == true, "保留相对布局的切换显示成功")
         model.setDisplayMode(.mirrored)
@@ -277,7 +282,10 @@ enum DisplayModeChecks {
         expect(mainRequests == oldRequests, "已断开的主屏请求不误操作其他显示器")
         observed = topology([display(1), display(2), display(3)])
         model.refresh()
-        expect(model.snapshot?.mainID == 1 && model.manualDisplayID == 2, "同步系统设置里的外部主屏变更")
+        expect(model.snapshot?.mainID == 1 && model.manualDisplayID == 1 && model.isSelectedMainDisplay,
+               "同步系统设置里的外部主屏变更并保持原屏幕选中")
+        model.selectDisplay(2)
+        expect(model.manualDisplayID == 2 && model.canArrangeSelectedDisplay, "可再次选中扩展副屏")
         model.setMainDisplay(3)
         observed = topology([display(1, origin: CGPoint(x: -3840, y: 0)),
                              display(2, origin: CGPoint(x: -1920, y: 200)), display(3, origin: .zero)], mainID: 3)
@@ -340,5 +348,188 @@ enum DisplayModeChecks {
         pendingArrange?(nil)
         pendingArrange = nil
         expect(events.count == 1, "关闭水波折射后不触发任何切换动画")
+    }
+
+    static func selectedDisplaySettings(expect: @escaping (Bool, String) -> Void) {
+        let suite = "org.edgeshift.selectedsettings.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+        defaults.set(false, forKey: "enabled")
+
+        let builtinMirrored = ConnectedDisplay(
+            id: 2,
+            bounds: CGRect(x: 0, y: 0, width: 1920, height: 1080),
+            name: "内建显示屏",
+            isActive: false,
+            mirrorSourceID: 1,
+            isBuiltin: true
+        )
+        let observed: DisplayTopology? = topology([display(1), builtinMirrored, display(3)])
+        var now = 10.0
+
+        let factoryProfile = DisplayColorProfile(id: DisplayColorProfile.factoryDefaultID, name: "Color LCD（默认）", url: nil, isFactoryDefault: true)
+        let p3Profile = DisplayColorProfile(id: "/System/Library/ColorSync/Profiles/Display P3.icc", name: "Display P3", url: URL(fileURLWithPath: "/System/Library/ColorSync/Profiles/Display P3.icc"), isFactoryDefault: false)
+        let srgbProfile = DisplayColorProfile(id: "/System/Library/ColorSync/Profiles/sRGB Profile.icc", name: "sRGB", url: URL(fileURLWithPath: "/System/Library/ColorSync/Profiles/sRGB Profile.icc"), isFactoryDefault: false)
+        let rates1: [DisplayRefreshRateOption] = [
+            DisplayRefreshRateOption(id: 88, hertz: 300, label: "300 Hz"),
+            DisplayRefreshRateOption(id: 92, hertz: 120, label: "120 Hz"),
+            DisplayRefreshRateOption(id: 93, hertz: 60, label: "60 Hz")
+        ]
+        let rates2: [DisplayRefreshRateOption] = [
+            DisplayRefreshRateOption(id: 14, hertz: 60, label: "60 Hz")
+        ]
+        let rates3: [DisplayRefreshRateOption] = [
+            DisplayRefreshRateOption(id: 72, hertz: 144, label: "144 Hz"),
+            DisplayRefreshRateOption(id: 75, hertz: 60, label: "60 Hz")
+        ]
+
+        var brightnessByDisplay: [CGDirectDisplayID: Double] = [2: 0.45]
+        var activeProfileByDisplay: [CGDirectDisplayID: String] = [1: p3Profile.id, 2: factoryProfile.id, 3: srgbProfile.id]
+        var activeRateByDisplay: [CGDirectDisplayID: Int32] = [1: 88, 2: 14, 3: 72]
+        var brightnessWrites: [(CGDirectDisplayID, Double)] = []
+        var profileWrites: [(CGDirectDisplayID, String)] = []
+        var rateWrites: [(CGDirectDisplayID, Int32)] = []
+        var profileFailure: String?
+        var rateFailure: String?
+
+        let model = AppModel(
+            defaults: defaults,
+            startsServices: false,
+            readTopology: { observed },
+            readDisplaySettings: { id, _ in
+                DisplaySettingsSnapshot(
+                    displayID: id,
+                    supportsBrightness: id == 2,
+                    brightness: brightnessByDisplay[id],
+                    activeProfileID: activeProfileByDisplay[id],
+                    availableProfiles: [factoryProfile, p3Profile, srgbProfile],
+                    activeRefreshRateModeID: activeRateByDisplay[id],
+                    availableRefreshRates: id == 1 ? rates1 : (id == 2 ? rates2 : rates3)
+                )
+            },
+            applyBrightness: { id, value in
+                brightnessWrites.append((id, value))
+                brightnessByDisplay[id] = value
+                return nil
+            },
+            applyColorProfile: { id, profile in
+                profileWrites.append((id, profile.id))
+                if let profileFailure { return profileFailure }
+                activeProfileByDisplay[id] = profile.id
+                return nil
+            },
+            applyRefreshRate: { id, modeID in
+                rateWrites.append((id, modeID))
+                if let rateFailure { return rateFailure }
+                activeRateByDisplay[id] = modeID
+                return nil
+            },
+            uptime: { now }
+        )
+
+        expect(model.manualDisplayID == 2 && model.selectedDisplay?.isBuiltin == true && model.selectedDisplay?.isMirrored == true,
+               "初始可选中处于镜像状态的内建显示屏")
+        expect(model.selectedDisplaySettings?.supportsBrightness == true && model.selectedDisplaySettings?.brightness == 0.45,
+               "选中内建镜像屏时加载原生亮度")
+        expect(model.selectedDisplaySettings?.activeProfileID == factoryProfile.id,
+               "选中内建镜像屏时加载对应颜色描述文件")
+
+        // Slider editing blocks external poll overwrite until editing ends.
+        model.setBrightnessEditing(true)
+        model.setSelectedBrightness(0.8)
+        expect(brightnessWrites.last?.0 == 2 && brightnessWrites.last?.1 == 0.8, "拖动亮度滑块写入当前选中内建屏")
+        brightnessByDisplay[2] = 0.2
+        now += 2.0
+        model.refresh()
+        expect(model.selectedDisplaySettings?.brightness == 0.8, "拖动滑块期间不被外部轮询回写覆盖")
+        model.setBrightnessEditing(false)
+        expect(model.selectedDisplaySettings?.brightness == 0.2, "松开滑块后恢复同步系统真实亮度")
+
+        // Switch profile on built-in display.
+        model.setSelectedColorProfile(p3Profile.id)
+        expect(profileWrites.last?.0 == 2 && profileWrites.last?.1 == p3Profile.id, "切换配置文件作用于当前选中屏幕")
+        expect(model.selectedDisplaySettings?.activeProfileID == p3Profile.id, "切换配置文件后更新选中屏状态")
+
+        // Click main display: settings follow main display (no brightness, own profile & refresh rates).
+        model.selectDisplay(1)
+        expect(model.isSelectedMainDisplay && model.selectedDisplaySettings?.displayID == 1, "点击主屏切换整个设置区到主屏")
+        expect(model.selectedDisplaySettings?.supportsBrightness == false && model.selectedDisplaySettings?.activeProfileID == p3Profile.id,
+               "主屏不支持原生亮度时不展示亮度并显示主屏配置文件")
+        expect(model.selectedDisplaySettings?.activeRefreshRateModeID == 88 && model.selectedDisplaySettings?.availableRefreshRates.count == 3,
+               "主屏加载对应刷新率列表")
+        model.setSelectedRefreshRate(92)
+        expect(rateWrites.last?.0 == 1 && rateWrites.last?.1 == 92 && model.selectedDisplaySettings?.activeRefreshRateModeID == 92,
+               "切换主屏刷新率成功并回读更新")
+
+        // Click extended secondary display and verify profile & refresh rate failure reporting.
+        model.selectDisplay(3)
+        expect(model.selectedDisplaySettings?.displayID == 3 && model.selectedDisplaySettings?.activeProfileID == srgbProfile.id,
+               "点击扩展副屏切换到副屏配置")
+        profileFailure = "模拟配置文件写入失败"
+        model.setSelectedColorProfile(factoryProfile.id)
+        expect(model.notice == "模拟配置文件写入失败" && model.selectedDisplaySettings?.activeProfileID == srgbProfile.id,
+               "配置文件切换失败时提示错误并回读原值")
+        rateFailure = "模拟刷新率写入失败"
+        model.setSelectedRefreshRate(75)
+        expect(model.notice == "模拟刷新率写入失败" && model.selectedDisplaySettings?.activeRefreshRateModeID == 72,
+               "刷新率切换失败时提示错误并回读原值")
+    }
+
+    static func diagramLayout(expect: (Bool, String) -> Void) {
+        let canvas = CGSize(width: 314, height: 156)
+        let main = ConnectedDisplay(id: 3, bounds: CGRect(x: 0, y: 0, width: 1920, height: 1080),
+                                    name: "AMZ G25F5", isActive: true, mirrorSourceID: nil, isBuiltin: false)
+        let mirror = ConnectedDisplay(id: 1, bounds: CGRect(x: 0, y: 0, width: 1920, height: 1080),
+                                      name: "内建显示屏", isActive: false, mirrorSourceID: 3, isBuiltin: true)
+        let ext = ConnectedDisplay(id: 2, bounds: CGRect(x: 1920, y: -303, width: 1080, height: 1920),
+                                   name: "24G2W1G3-", isActive: true, mirrorSourceID: nil, isBuiltin: false)
+        let mixed = topology([main, mirror, ext], mainID: 3)
+
+        let layoutMainSelected = DiagramLayout.compute(topology: mixed, canvasSize: canvas, selectedID: 3)
+        expect(layoutMainSelected.nodes.count == 3, "混合模式示意图包含主屏、镜像屏与扩展副屏全部三块屏幕")
+        let mainNode = layoutMainSelected.node(for: 3)!
+        let mirrorNode = layoutMainSelected.node(for: 1)!
+        let extNode = layoutMainSelected.node(for: 2)!
+
+        let canvasRect = CGRect(origin: .zero, size: canvas)
+        expect(layoutMainSelected.nodes.allSatisfy { canvasRect.contains($0.frame) }, "所有屏幕（含错位镜像屏）均完整落在画布内")
+        expect(mirrorNode.role == .mirrored(sourceID: 3) && !mirrorNode.isDraggable && !mainNode.isDraggable && extNode.isDraggable,
+               "仅扩展副屏可拖动，主屏与镜像屏仅点击选中")
+        expect(mirrorNode.mirrorOffsetSign.x < 0, "右侧有扩展副屏时，镜像屏自动向左方空旷侧错位")
+        expect(!mirrorNode.frame.intersects(extNode.frame), "错位镜像屏不与右侧扩展副屏重叠")
+
+        // Exposed area of mirrored screen is clickable even when main screen is selected on top.
+        let exposedMirrorPt = CGPoint(x: mirrorNode.frame.minX + 6, y: mirrorNode.frame.maxY - 6)
+        expect(layoutMainSelected.hitTest(at: exposedMirrorPt) == 1, "选中主屏时仍可直接点击露出的镜像屏")
+        let mainCenterPt = CGPoint(x: mainNode.frame.maxX - 8, y: mainNode.frame.minY + 8)
+        expect(layoutMainSelected.hitTest(at: mainCenterPt) == 3, "主屏主体区域可准确点击命中")
+        let extCenterPt = CGPoint(x: extNode.frame.midX, y: extNode.frame.midY)
+        expect(layoutMainSelected.hitTest(at: extCenterPt) == 2, "扩展副屏可准确点击命中")
+
+        // Selecting mirrored display raises it visually while keeping main display clickable.
+        let layoutMirrorSelected = DiagramLayout.compute(topology: mixed, canvasSize: canvas, selectedID: 1)
+        let mainNode2 = layoutMirrorSelected.node(for: 3)!
+        let mirrorNode2 = layoutMirrorSelected.node(for: 1)!
+        expect(mirrorNode2.zIndex > mainNode2.zIndex, "选中镜像屏时将其视觉提层")
+        expect(layoutMirrorSelected.hitTest(at: CGPoint(x: mainNode2.frame.maxX - 6, y: mainNode2.frame.minY + 6)) == 3,
+               "镜像屏置顶时主屏另一侧仍可直接点回")
+
+        // Drag preview only applies to extended secondary displays and snaps properly.
+        expect(layoutMainSelected.dragPreview(for: 3, translation: CGSize(width: -40, height: 0), topology: mixed) == nil,
+               "主屏不生成拖动预览")
+        expect(layoutMainSelected.dragPreview(for: 1, translation: CGSize(width: -40, height: 0), topology: mixed) == nil,
+               "镜像屏不生成拖动预览")
+        let extPreview = layoutMainSelected.dragPreview(for: 2, translation: CGSize(width: -200, height: 0), topology: mixed)
+        expect(extPreview != nil && extPreview!.snappedOrigin.x == -1080,
+               "向左拖动扩展副屏时实时吸附到主屏左侧")
+
+        // Single-display and all-mirrored topologies still render clickable diagrams.
+        let allMirrored = topology([main, mirror], mainID: 3)
+        let mirroredLayout = DiagramLayout.compute(topology: allMirrored, canvasSize: canvas, selectedID: 1)
+        expect(mirroredLayout.nodes.count == 2 && mirroredLayout.nodes.allSatisfy { canvasRect.contains($0.frame) },
+               "全镜像模式仍完整渲染主屏与镜像屏")
+        let singleLayout = DiagramLayout.compute(topology: topology([main], mainID: 3), canvasSize: canvas, selectedID: 3)
+        expect(singleLayout.nodes.count == 1 && singleLayout.hitTest(at: CGPoint(x: singleLayout.nodes[0].frame.midX, y: singleLayout.nodes[0].frame.midY)) == 3,
+               "单屏模式正常渲染并可点击")
     }
 }

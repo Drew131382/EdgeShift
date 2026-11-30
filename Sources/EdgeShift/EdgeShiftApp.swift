@@ -25,11 +25,7 @@ final class MenuBarController: NSObject, NSApplicationDelegate, NSPopoverDelegat
     private var progressObserver: AnyCancellable?
     private var outsideClickMonitor: Any?
     private var localClickMonitor: Any?
-    private lazy var popover: NSPopover = {
-        let popover = Self.makePopover(model: model)
-        popover.delegate = self
-        return popover
-    }()
+    private var popover: NSPopover?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
@@ -54,20 +50,31 @@ final class MenuBarController: NSObject, NSApplicationDelegate, NSPopoverDelegat
         content.sizingOptions.insert(.preferredContentSize)
         content.onCancel = { [weak popover] in popover?.performClose(nil) }
         popover.contentViewController = content
-        popover.contentSize = NSSize(width: 350, height: 760)
         popover.behavior = .transient
         return popover
     }
 
     @objc private func togglePopover() {
         guard let button = statusItem?.button else { return }
-        if popover.isShown {
+        if let popover, popover.isShown {
             popover.performClose(nil)
         } else {
-            model.refresh()
-            NSApp.activate(ignoringOtherApps: true)
+            model.refreshForPopoverOpen()
+            if #available(macOS 14.0, *) {
+                NSApp.activate()
+            } else {
+                NSApp.activate(ignoringOtherApps: true)
+            }
+            // Create a fresh NSPopover on each open so macOS does not reuse a stale
+            // cached window bottom-Y origin when the previous session had a different height.
+            let popover = Self.makePopover(model: model)
+            popover.delegate = self
+            self.popover = popover
             popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
             popover.contentViewController?.view.window?.makeKey()
+            DispatchQueue.main.async { [weak popover] in
+                popover?.contentViewController?.view.window?.makeKey()
+            }
         }
     }
 
@@ -75,15 +82,15 @@ final class MenuBarController: NSObject, NSApplicationDelegate, NSPopoverDelegat
         stopClickMonitors()
         let clicks: NSEvent.EventTypeMask = [.leftMouseDown, .rightMouseDown, .otherMouseDown]
         outsideClickMonitor = NSEvent.addGlobalMonitorForEvents(matching: clicks) { [weak self] _ in
-            DispatchQueue.main.async { self?.popover.performClose(nil) }
+            DispatchQueue.main.async { self?.popover?.performClose(nil) }
         }
         localClickMonitor = NSEvent.addLocalMonitorForEvents(matching: clicks) { [weak self] event in
             MainActor.assumeIsolated {
-                guard let self, self.popover.isShown else { return }
+                guard let self, let popover = self.popover, popover.isShown else { return }
                 // Native Picker menus and the status button handle their own clicks.
                 // Returning the event lets the clicked control receive it normally.
                 if let window = event.window {
-                    if window === self.popover.contentViewController?.view.window || window.level == .popUpMenu {
+                    if window === popover.contentViewController?.view.window || window.level == .popUpMenu {
                         return
                     }
                     if let button = self.statusItem?.button, window === button.window,
@@ -91,16 +98,21 @@ final class MenuBarController: NSObject, NSApplicationDelegate, NSPopoverDelegat
                         return
                     }
                 }
-                self.popover.performClose(nil)
+                popover.performClose(nil)
             }
             return event
         }
     }
 
-    func popoverDidClose(_ notification: Notification) { stopClickMonitors() }
+    func popoverDidClose(_ notification: Notification) {
+        stopClickMonitors()
+        if (notification.object as? NSPopover) === popover {
+            popover = nil
+        }
+    }
 
     func applicationDidResignActive(_ notification: Notification) {
-        if popover.isShown { popover.performClose(nil) }
+        if let popover, popover.isShown { popover.performClose(nil) }
     }
 
     func applicationWillTerminate(_ notification: Notification) { stopClickMonitors() }
@@ -147,37 +159,29 @@ struct ContentView: View {
                 Circle().fill(model.automaticReady ? Color.green : Color.orange).frame(width: 8, height: 8)
                     .accessibilityLabel(model.automaticReady ? "自动排列已就绪" : "自动排列未就绪或已暂停")
             }
-            mainDisplayControls
-            displayModeControls
-            if let snapshot = model.snapshot {
-                ArrangementView(snapshot: snapshot, selectedID: model.manualDisplayID, onMove: { id, origin in
-                    guard model.snapshot == snapshot else { return }
-                    model.manualDisplayID = id
-                    model.arrange(displayID: id, origin: origin)
-                })
-                    .frame(height: 145)
-                    .allowsHitTesting(!model.isChangingDisplays)
-                Text("拖动扩展副屏贴合其他屏幕；自动排列按系统识别顺序轮流选择扩展副屏。")
+            if let topology = model.topology, !topology.displays.isEmpty {
+                ArrangementView(
+                    topology: topology,
+                    selectedID: model.manualDisplayID,
+                    isInteractionEnabled: !model.isChangingDisplays,
+                    onSelect: { id in
+                        model.selectDisplay(id)
+                    },
+                    onMove: { id, origin in
+                        guard model.topology == topology else { return }
+                        model.manualDisplayID = id
+                        model.arrange(displayID: id, origin: origin)
+                    }
+                )
+                    .frame(height: 156)
+                Text(diagramHint)
                     .font(.caption).foregroundStyle(.secondary)
+                selectedDisplayControls
             } else {
                 ContentUnavailableViewCompat(
-                    title: model.topology == nil ? "正在读取显示器状态" :
-                        (model.selectedDisplay?.mode == .mirrored ? "副屏正在复制显示" : "暂无可排列的扩展副屏"),
-                    message: model.selectedDisplay == nil ? "连接至少两块显示器后可选择扩展或复制。" : "在上方选择“扩展”后可调整排列。")
+                    title: "正在读取显示器状态",
+                    message: "暂时无法获取已连接的显示器，请稍候。")
                     .frame(maxWidth: .infinity).frame(height: 135)
-            }
-            if model.selectedDisplay != nil {
-                VStack(spacing: 8) {
-                    HStack(spacing: 8) {
-                        moveButton("移到上方", icon: "arrow.up", side: .top)
-                        moveButton("移到下方", icon: "arrow.down", side: .bottom)
-                    }
-                    HStack(spacing: 8) {
-                        moveButton("移到左侧", icon: "arrow.left", side: .left)
-                        moveButton("移到右侧", icon: "arrow.right", side: .right)
-                    }
-                }.buttonStyle(.bordered)
-                    .disabled(!model.canArrangeSelectedDisplay)
             }
             Divider()
             Toggle("边缘推动自动排列", isOn: $model.enabled)
@@ -241,59 +245,176 @@ struct ContentView: View {
         .padding(18).frame(width: 350)
     }
 
-    @ViewBuilder private var mainDisplayControls: some View {
-        if let topology = model.topology {
-            VStack(alignment: .leading, spacing: 6) {
-                Picker("主显示器", selection: Binding(get: { model.topology?.mainID ?? 0 },
-                                                   set: { model.setMainDisplay($0) })) {
-                    ForEach(topology.independentDisplays) { display in
-                        Text("\(topology.number(for: display.id)) · \(display.name)").tag(display.id)
-                    }
-                }
-                .disabled(model.isChangingDisplays || topology.independentDisplays.count < 2)
-                if model.pendingMainDisplayChange != nil {
-                    Text("正在切换主显示器…").font(.caption).foregroundStyle(.secondary)
-                } else if topology.independentDisplays.count < 2, topology.secondaries.contains(where: { $0.mode == .mirrored }) {
-                    Text("复制屏需先切回扩展，才能设为主显示器。")
-                        .font(.caption).foregroundStyle(.secondary)
-                }
-            }
+    private var diagramHint: String {
+        guard let topology = model.topology, let selected = model.selectedDisplay else {
+            return "点击示意图中的屏幕切换设置；拖动扩展副屏贴合其他屏幕。"
         }
+        if selected.id == topology.mainID {
+            return "点击屏幕切换对应设置；当前选中主显示器，拖动扩展副屏可调整排列。"
+        }
+        if selected.isMirrored {
+            return "点击屏幕切换对应设置；虚线卡片为镜像屏幕，切回扩展后可拖动排列。"
+        }
+        return "点击屏幕切换对应设置；拖动扩展副屏贴合其他屏幕。"
     }
 
-    @ViewBuilder private var displayModeControls: some View {
+    private func roleBadge(for display: ConnectedDisplay, in topology: DisplayTopology) -> String {
+        if display.id == topology.mainID { return "主屏" }
+        if display.isMirrored { return "镜像" }
+        return "扩展"
+    }
+
+    @ViewBuilder private var selectedDisplayControls: some View {
         if let topology = model.topology, let selected = model.selectedDisplay {
-            VStack(alignment: .leading, spacing: 8) {
-                if topology.secondaries.count > 1 {
-                    Picker("副屏", selection: $model.manualDisplayID) {
-                        ForEach(topology.secondaries) { display in
-                            Text("\(topology.number(for: display.id)) · \(display.name)").tag(display.id)
+            VStack(alignment: .leading, spacing: 10) {
+                if topology.displays.count > 1 {
+                    Picker("当前屏幕", selection: Binding(
+                        get: { model.manualDisplayID },
+                        set: { model.selectDisplay($0) }
+                    )) {
+                        ForEach(topology.displays) { display in
+                            Text("\(topology.number(for: display.id)) · \(display.name)（\(roleBadge(for: display, in: topology))）")
+                                .tag(display.id)
                         }
                     }
                     .disabled(model.isChangingDisplays)
                 } else {
-                    Text("副屏 \(topology.number(for: selected.id)) · \(selected.name)")
-                        .font(.callout).lineLimit(1).help(selected.name)
-                }
-                Picker("显示模式", selection: Binding(get: { model.selectedDisplay?.mode ?? .extended },
-                                                   set: { model.setDisplayMode($0) })) {
-                    ForEach(DisplayMode.allCases, id: \.self) { mode in
-                        Text(mode.rawValue).tag(mode)
+                    HStack(spacing: 6) {
+                        Text("\(topology.number(for: selected.id)) · \(selected.name)")
+                            .font(.callout.weight(.medium))
+                            .lineLimit(1)
+                            .help(selected.name)
+                        Spacer()
+                        Text(roleBadge(for: selected, in: topology))
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
                     }
                 }
-                .pickerStyle(.segmented)
-                .disabled(model.isChangingDisplays)
-                if model.isSwitchingMode {
-                    Text("正在切换显示模式…")
-                        .font(.caption).foregroundStyle(.secondary)
-                } else if let sourceID = selected.mirrorSourceID {
-                    let sourceName = topology.displays.first(where: { $0.id == sourceID })?.name ?? "显示器"
-                    Text("正在复制\(sourceID == topology.mainID ? "主屏" : "屏幕") \(topology.number(for: sourceID)) · \(sourceName)；复制屏幕无法单独排列。")
-                        .font(.caption).foregroundStyle(.secondary)
+
+                if selected.id == topology.mainID {
+                    let mirrors = topology.mirrors(of: selected.id)
+                    if model.pendingMainDisplayChange != nil {
+                        Text("正在切换主显示器…")
+                            .font(.caption).foregroundStyle(.secondary)
+                    } else if !mirrors.isEmpty {
+                        let names = mirrors.map { "\(topology.number(for: $0.id)) · \($0.name)" }.joined(separator: "、")
+                        Text("当前为主显示器；\(names) 正在镜像此屏幕。")
+                            .font(.caption).foregroundStyle(.secondary)
+                    } else {
+                        Text("当前为主显示器（菜单栏与 Dock 所在屏幕）。")
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
                 } else {
-                    Text("扩展使用独立桌面；复制显示当前主屏内容。")
-                        .font(.caption).foregroundStyle(.secondary)
+                    Picker("显示模式", selection: Binding(
+                        get: { model.selectedDisplay?.mode ?? .extended },
+                        set: { model.setDisplayMode($0) }
+                    )) {
+                        ForEach(DisplayMode.allCases, id: \.self) { mode in
+                            Text(mode.rawValue).tag(mode)
+                        }
+                    }
+                    .pickerStyle(.segmented)
+                    .disabled(model.isChangingDisplays)
+
+                    if model.isSwitchingMode {
+                        Text("正在切换显示模式…")
+                            .font(.caption).foregroundStyle(.secondary)
+                    } else if model.pendingMainDisplayChange != nil {
+                        Text("正在切换主显示器…")
+                            .font(.caption).foregroundStyle(.secondary)
+                    } else if let sourceID = selected.mirrorSourceID {
+                        let sourceName = topology.displays.first(where: { $0.id == sourceID })?.name ?? "显示器"
+                        Text("正在镜像\(sourceID == topology.mainID ? "主屏" : "屏幕") \(topology.number(for: sourceID)) · \(sourceName)；切回扩展后可独立排列或设为主显示器。")
+                            .font(.caption).foregroundStyle(.secondary)
+                    } else {
+                        Text("扩展使用独立桌面；复制将镜像当前主屏内容。")
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
+
+                    if selected.mode == .extended {
+                        Button {
+                            model.setMainDisplay(selected.id)
+                        } label: {
+                            Label("设为主显示器", systemImage: "menubar.rectangle")
+                                .frame(maxWidth: .infinity)
+                        }
+                        .buttonStyle(.bordered)
+                        .disabled(!model.canSetSelectedAsMainDisplay)
+
+                        VStack(spacing: 8) {
+                            HStack(spacing: 8) {
+                                moveButton("移到上方", icon: "arrow.up", side: .top)
+                                moveButton("移到下方", icon: "arrow.down", side: .bottom)
+                            }
+                            HStack(spacing: 8) {
+                                moveButton("移到左侧", icon: "arrow.left", side: .left)
+                                moveButton("移到右侧", icon: "arrow.right", side: .right)
+                            }
+                        }
+                        .buttonStyle(.bordered)
+                        .disabled(!model.canArrangeSelectedDisplay)
+                    }
                 }
+
+                selectedDisplayHardwareControls(for: selected)
+            }
+        }
+    }
+
+    @ViewBuilder private func selectedDisplayHardwareControls(for selected: ConnectedDisplay) -> some View {
+        if let settings = model.selectedDisplaySettings, settings.displayID == selected.id {
+            if settings.supportsBrightness, let brightness = settings.brightness {
+                VStack(alignment: .leading, spacing: 4) {
+                    HStack {
+                        Text("亮度")
+                        Spacer()
+                        Text("\(Int((brightness * 100).rounded()))%")
+                            .font(.caption.monospacedDigit())
+                            .foregroundStyle(.secondary)
+                    }
+                    HStack(spacing: 8) {
+                        Image(systemName: "sun.min")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        Slider(
+                            value: Binding(
+                                get: { model.selectedDisplaySettings?.brightness ?? brightness },
+                                set: { model.setSelectedBrightness($0) }
+                            ),
+                            in: 0...1,
+                            onEditingChanged: { editing in
+                                model.setBrightnessEditing(editing)
+                            }
+                        )
+                        Image(systemName: "sun.max")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+            }
+
+            if !settings.availableRefreshRates.isEmpty {
+                Picker("刷新率", selection: Binding(
+                    get: { settings.activeRefreshRateModeID ?? settings.availableRefreshRates.first?.id ?? 0 },
+                    set: { model.setSelectedRefreshRate($0) }
+                )) {
+                    ForEach(settings.availableRefreshRates) { option in
+                        Text(option.label).tag(option.id)
+                    }
+                }
+                .disabled(model.isChangingDisplays || settings.availableRefreshRates.count < 2)
+            }
+
+            if !settings.availableProfiles.isEmpty {
+                Picker("配置文件", selection: Binding(
+                    get: { settings.activeProfileID ?? settings.availableProfiles.first?.id ?? "" },
+                    set: { model.setSelectedColorProfile($0) }
+                )) {
+                    ForEach(settings.availableProfiles) { profile in
+                        Text(profile.name).tag(profile.id)
+                    }
+                }
+                .disabled(model.isChangingDisplays)
             }
         }
     }
@@ -333,53 +454,267 @@ final class DragModel: ObservableObject {
 }
 
 struct ArrangementView: View {
-    let snapshot: DisplaySnapshot
+    let topology: DisplayTopology
     let selectedID: CGDirectDisplayID
+    let isInteractionEnabled: Bool
+    let onSelect: (CGDirectDisplayID) -> Void
     let onMove: (CGDirectDisplayID, CGPoint) -> Void
     @StateObject private var dragModel = DragModel()
+
     var body: some View {
         GeometryReader { proxy in
-            let union = snapshot.displays.dropFirst().reduce(snapshot.displays[0].bounds) { $0.union($1.bounds) }
-            let scale = min((proxy.size.width - 16) / max(union.width, 1), (proxy.size.height - 16) / max(union.height, 1), 0.13)
-            let offset = CGPoint(x: (proxy.size.width - union.width * scale) / 2 - union.minX * scale,
-                                 y: (proxy.size.height - union.height * scale) / 2 - union.minY * scale)
+            let layout = DiagramLayout.compute(topology: topology, canvasSize: proxy.size, selectedID: selectedID)
+            let activeDrag: DiagramDragPreview? = dragModel.displayID.flatMap { id in
+                layout.dragPreview(for: id, translation: dragModel.translation, topology: topology)
+            }
             let panelShape = RoundedRectangle(cornerRadius: 12, style: .continuous)
+
             ZStack(alignment: .topLeading) {
                 panelShape.fill(Color.primary.opacity(0.04))
-                ForEach(snapshot.displays) { display in
-                    if display.id == snapshot.mainID {
-                        screen(display.bounds, label: "主屏 \(snapshot.number(for: display.id))", color: .secondary, scale: scale)
-                            .overlay(alignment: .top) {
-                                Capsule().fill(Color.primary.opacity(0.4)).frame(height: 3).padding(6)
-                            }
-                            .position(x: offset.x + display.bounds.midX * scale, y: offset.y + display.bounds.midY * scale)
-                            .accessibilityLabel("主显示器 \(snapshot.number(for: display.id))")
-                    } else {
-                        screen(display.bounds, label: "副屏 \(snapshot.number(for: display.id))", color: display.id == selectedID ? .accentColor : .secondary, scale: scale)
-                            .position(x: offset.x + display.bounds.midX * scale + (dragModel.displayID == display.id ? dragModel.translation.width : 0),
-                                      y: offset.y + display.bounds.midY * scale + (dragModel.displayID == display.id ? dragModel.translation.height : 0))
-                            .gesture(DragGesture(minimumDistance: 2)
-                                .onChanged { dragModel.displayID = display.id; dragModel.translation = $0.translation }
-                                .onEnded { value in
-                                    let point = CGPoint(x: display.bounds.minX + value.translation.width / scale,
-                                                        y: display.bounds.minY + value.translation.height / scale)
-                                    dragModel.translation = .zero; dragModel.displayID = nil
-                                    let otherScreens = snapshot.displays.filter { $0.id != display.id }.map(\.bounds)
-                                    let origin = LayoutGeometry.snappedToDisplays(secondary: display.bounds.size, proposed: point, otherScreens: otherScreens) ?? point
-                                    onMove(display.id, origin)
-                                })
-                            .accessibilityLabel("副屏 \(snapshot.number(for: display.id))，可拖动调整位置")
-                    }
+
+                if let activeDrag {
+                    let previewShape = RoundedRectangle(cornerRadius: 6, style: .continuous)
+                    previewShape
+                        .fill(Color.accentColor.opacity(0.10))
+                        .overlay(previewShape.stroke(Color.accentColor.opacity(0.75), style: StrokeStyle(lineWidth: 1.5, dash: [4, 3])))
+                        .frame(width: activeDrag.snappedFrame.width, height: activeDrag.snappedFrame.height)
+                        .position(x: activeDrag.snappedFrame.midX, y: activeDrag.snappedFrame.midY)
+                        .zIndex(90)
                 }
-            }.clipShape(panelShape)
+
+                ForEach(layout.nodes) { node in
+                    let isDraggingThis = activeDrag?.displayID == node.id
+                    let drawFrame = isDraggingThis ? activeDrag!.draggedFrame : node.frame
+                    displayCard(node, size: drawFrame.size, isDragging: isDraggingThis)
+                        .position(x: drawFrame.midX, y: drawFrame.midY)
+                        .zIndex(isDraggingThis ? 100 : node.zIndex)
+                }
+
+                DiagramInteractionOverlay(
+                    layout: layout,
+                    isEnabled: isInteractionEnabled,
+                    onSelect: onSelect,
+                    onDragChanged: { id, translation in
+                        dragModel.displayID = id
+                        dragModel.translation = translation
+                    },
+                    onDragEnded: { id, translation, startLayout in
+                        dragModel.translation = .zero
+                        dragModel.displayID = nil
+                        if let preview = startLayout.dragPreview(for: id, translation: translation, topology: topology) {
+                            onMove(id, preview.snappedOrigin)
+                        }
+                    }
+                )
+                .frame(width: proxy.size.width, height: proxy.size.height)
+                .zIndex(200)
+            }
+            .clipShape(panelShape)
         }
     }
-    func screen(_ rect: CGRect, label: String, color: Color, scale: CGFloat) -> some View {
+
+    @ViewBuilder
+    private func displayCard(_ node: DiagramDisplayNode, size: CGSize, isDragging: Bool) -> some View {
         let outline = RoundedRectangle(cornerRadius: 6, style: .continuous)
-        return outline
-            .fill(color.opacity(0.18))
-            .overlay(outline.stroke(color.opacity(0.7), lineWidth: 1.5))
-            .overlay(Text(label).font(.caption.weight(.medium)).foregroundStyle(color))
-            .frame(width: rect.width * scale, height: rect.height * scale)
+        let color: Color = node.isSelected ? .accentColor : .secondary
+        switch node.role {
+        case .main:
+            outline
+                .fill(color.opacity(node.isSelected ? 0.22 : 0.14))
+                .background(outline.fill(.regularMaterial))
+                .overlay(outline.stroke(color.opacity(node.isSelected ? 0.95 : 0.65), lineWidth: node.isSelected ? 2 : 1.5))
+                .overlay(alignment: .top) {
+                    Capsule()
+                        .fill(color.opacity(node.isSelected ? 0.75 : 0.45))
+                        .frame(height: 3)
+                        .padding(6)
+                }
+                .overlay {
+                    Text("主屏 \(node.number)")
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(color)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.75)
+                        .padding(.horizontal, 4)
+                }
+                .frame(width: size.width, height: size.height)
+                .shadow(color: node.isSelected ? Color.black.opacity(0.14) : Color.black.opacity(0.05), radius: node.isSelected ? 4 : 2, y: 1)
+                .accessibilityLabel("主显示器 \(node.number)，\(node.name)，点击查看设置")
+
+        case .extended:
+            outline
+                .fill(color.opacity(isDragging ? 0.28 : (node.isSelected ? 0.22 : 0.14)))
+                .background(outline.fill(.regularMaterial))
+                .overlay(outline.stroke(color.opacity(node.isSelected || isDragging ? 0.95 : 0.65), lineWidth: node.isSelected || isDragging ? 2 : 1.5))
+                .overlay {
+                    Text("副屏 \(node.number)")
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(color)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.75)
+                        .padding(.horizontal, 4)
+                }
+                .frame(width: size.width, height: size.height)
+                .shadow(color: isDragging ? Color.black.opacity(0.18) : .clear, radius: 5, y: 2)
+                .accessibilityLabel("副屏 \(node.number)，\(node.name)，点击选中或拖动调整位置")
+
+        case .mirrored:
+            let exposedAlignment = Alignment(
+                horizontal: node.isSelected ? .center : (node.mirrorOffsetSign.x < 0 ? .leading : .trailing),
+                vertical: node.isSelected ? .center : (node.mirrorOffsetSign.y > 0 ? .bottom : .top)
+            )
+            outline
+                .fill(color.opacity(node.isSelected ? 0.20 : 0.11))
+                .background(outline.fill(node.isSelected ? .regularMaterial : .ultraThinMaterial))
+                .overlay(
+                    outline.stroke(
+                        color.opacity(node.isSelected ? 0.95 : 0.65),
+                        style: StrokeStyle(lineWidth: node.isSelected ? 1.8 : 1.3, dash: [4, 3])
+                    )
+                )
+                .overlay(alignment: exposedAlignment) {
+                    HStack(spacing: 3) {
+                        Image(systemName: "rectangle.on.rectangle")
+                            .font(.system(size: 9, weight: .semibold))
+                        Text("镜像 \(node.number)")
+                            .font(.system(size: 10, weight: .medium))
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.75)
+                    }
+                    .foregroundStyle(color)
+                    .padding(.horizontal, 5)
+                    .padding(.vertical, 3)
+                }
+                .frame(width: size.width, height: size.height)
+                .shadow(color: node.isSelected ? Color.black.opacity(0.16) : Color.black.opacity(0.06), radius: node.isSelected ? 4 : 2, y: 1)
+                .accessibilityLabel("镜像屏 \(node.number)，\(node.name)，点击查看设置")
+        }
+    }
+}
+
+private struct DiagramInteractionOverlay: NSViewRepresentable {
+    let layout: DiagramLayout
+    let isEnabled: Bool
+    let onSelect: (CGDirectDisplayID) -> Void
+    let onDragChanged: (CGDirectDisplayID, CGSize) -> Void
+    let onDragEnded: (CGDirectDisplayID, CGSize, DiagramLayout) -> Void
+
+    func makeNSView(context: Context) -> DiagramInteractionNSView {
+        let view = DiagramInteractionNSView()
+        update(view)
+        return view
+    }
+
+    func updateNSView(_ nsView: DiagramInteractionNSView, context: Context) {
+        update(nsView)
+    }
+
+    private func update(_ view: DiagramInteractionNSView) {
+        view.layout = layout
+        view.isEnabled = isEnabled
+        view.onSelect = onSelect
+        view.onDragChanged = onDragChanged
+        view.onDragEnded = onDragEnded
+    }
+}
+
+private final class DiagramInteractionNSView: NSView {
+    var layout = DiagramLayout(canvasSize: .zero, scale: 0.05, offset: .zero, nodes: [])
+    var isEnabled = true
+    var onSelect: ((CGDirectDisplayID) -> Void)?
+    var onDragChanged: ((CGDirectDisplayID, CGSize) -> Void)?
+    var onDragEnded: ((CGDirectDisplayID, CGSize, DiagramLayout) -> Void)?
+
+    private var pressedID: CGDirectDisplayID?
+    private var canDragPressed = false
+    private var isDragging = false
+    private var downPoint: CGPoint = .zero
+    private var dragStartLayout: DiagramLayout?
+    private var trackingArea: NSTrackingArea?
+
+    override var isFlipped: Bool { true }
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let trackingArea { removeTrackingArea(trackingArea) }
+        let area = NSTrackingArea(
+            rect: bounds,
+            options: [.mouseMoved, .mouseEnteredAndExited, .activeAlways, .inVisibleRect],
+            owner: self,
+            userInfo: nil
+        )
+        addTrackingArea(area)
+        trackingArea = area
+    }
+
+    override func mouseMoved(with event: NSEvent) {
+        updateCursor(at: convert(event.locationInWindow, from: nil))
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        if !isDragging { NSCursor.arrow.set() }
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        guard isEnabled else { return }
+        let point = convert(event.locationInWindow, from: nil)
+        guard let hitID = layout.hitTest(at: point),
+              let node = layout.node(for: hitID) else { return }
+        pressedID = hitID
+        canDragPressed = node.isDraggable
+        isDragging = false
+        downPoint = point
+        dragStartLayout = layout
+        onSelect?(hitID)
+        if node.isDraggable {
+            NSCursor.openHand.set()
+        }
+    }
+
+    override func mouseDragged(with event: NSEvent) {
+        guard isEnabled, let id = pressedID, canDragPressed else { return }
+        let point = convert(event.locationInWindow, from: nil)
+        let dx = point.x - downPoint.x
+        let dy = point.y - downPoint.y
+        if !isDragging, hypot(dx, dy) >= 3 {
+            isDragging = true
+            NSCursor.closedHand.set()
+        }
+        if isDragging {
+            onDragChanged?(id, CGSize(width: dx, height: dy))
+        }
+    }
+
+    override func mouseUp(with event: NSEvent) {
+        guard let id = pressedID else { return }
+        let point = convert(event.locationInWindow, from: nil)
+        let wasDragging = isDragging
+        let startLayout = dragStartLayout ?? layout
+        let translation = CGSize(width: point.x - downPoint.x, height: point.y - downPoint.y)
+
+        pressedID = nil
+        canDragPressed = false
+        isDragging = false
+        dragStartLayout = nil
+
+        if wasDragging {
+            onDragEnded?(id, translation, startLayout)
+        }
+        updateCursor(at: point)
+    }
+
+    private func updateCursor(at point: CGPoint) {
+        guard isEnabled, !isDragging else { return }
+        guard let hitID = layout.hitTest(at: point),
+              let node = layout.node(for: hitID) else {
+            NSCursor.arrow.set()
+            return
+        }
+        if node.isDraggable {
+            NSCursor.openHand.set()
+        } else {
+            NSCursor.pointingHand.set()
+        }
     }
 }

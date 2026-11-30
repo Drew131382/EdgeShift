@@ -41,7 +41,14 @@ final class AppModel: ObservableObject {
     @Published var loginEnabled = false
     @Published var permission = false
     @Published private(set) var screenCapturePermission = false
-    @Published var manualDisplayID: CGDirectDisplayID = 0
+    @Published private(set) var selectedDisplaySettings: DisplaySettingsSnapshot?
+    @Published var manualDisplayID: CGDirectDisplayID = 0 {
+        didSet {
+            if manualDisplayID != oldValue {
+                refreshSelectedDisplaySettings(force: true, refreshCatalog: false)
+            }
+        }
+    }
     private var tap: CFMachPort?
     private var source: CFRunLoopSource?
     private var pushSession = AutomaticPushSession()
@@ -51,6 +58,10 @@ final class AppModel: ObservableObject {
     private let applyDisplayMode: (DisplayTopology, CGDirectDisplayID, DisplayMode) -> String?
     private let applyMainDisplay: (DisplayTopology, CGDirectDisplayID) -> String?
     private let applyArrangement: ArrangeOperation
+    private let readDisplaySettings: (CGDirectDisplayID, Bool) -> DisplaySettingsSnapshot
+    private let applyBrightness: (CGDirectDisplayID, Double) -> String?
+    private let applyColorProfile: (CGDirectDisplayID, DisplayColorProfile) -> String?
+    private let applyRefreshRate: (CGDirectDisplayID, Int32) -> String?
     private let onSwitchRipple: ((SwitchRippleEvent) -> Void)?
     private let uptime: () -> TimeInterval
     private let ownBundleID = Bundle.main.bundleIdentifier ?? "com.edgeshift.app"
@@ -59,6 +70,8 @@ final class AppModel: ObservableObject {
     private lazy var pauseSettingsWindow = PauseSettingsWindowController(model: self)
     private var cooldownUntil: TimeInterval = 0
     private var lastScreenCaptureCheck: TimeInterval = -10
+    private var lastDisplaySettingsCheck: TimeInterval = -10
+    private var isAdjustingBrightness = false
     private var isPushRippleActive = false
     private var rippleOverlay: WaterRippleOverlay?
     private var timer: Timer?
@@ -75,6 +88,14 @@ final class AppModel: ObservableObject {
              DisplayManager.setMainDisplay($0, displayID: $1)
          }, applyArrangement: @escaping ArrangeOperation = {
              DisplayManager.arrangeAsync($0, displayID: $1, origin: $2, completion: $3)
+         }, readDisplaySettings: @escaping (CGDirectDisplayID, Bool) -> DisplaySettingsSnapshot = {
+             DisplaySettingsService.snapshot(for: $0, forceRefreshCatalog: $1)
+         }, applyBrightness: @escaping (CGDirectDisplayID, Double) -> String? = {
+             DisplaySettingsService.setBrightness(displayID: $0, value: $1)
+         }, applyColorProfile: @escaping (CGDirectDisplayID, DisplayColorProfile) -> String? = {
+             DisplaySettingsService.setColorProfile(displayID: $0, profile: $1)
+         }, applyRefreshRate: @escaping (CGDirectDisplayID, Int32) -> String? = {
+             DisplaySettingsService.setRefreshRate(displayID: $0, modeID: $1)
          }, onSwitchRipple: ((SwitchRippleEvent) -> Void)? = nil,
          uptime: @escaping () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }) {
         self.defaults = defaults
@@ -83,6 +104,10 @@ final class AppModel: ObservableObject {
         self.applyDisplayMode = applyDisplayMode
         self.applyMainDisplay = applyMainDisplay
         self.applyArrangement = applyArrangement
+        self.readDisplaySettings = readDisplaySettings
+        self.applyBrightness = applyBrightness
+        self.applyColorProfile = applyColorProfile
+        self.applyRefreshRate = applyRefreshRate
         self.onSwitchRipple = onSwitchRipple
         self.uptime = uptime
         enabled = defaults.object(forKey: "enabled") as? Bool ?? true
@@ -122,9 +147,104 @@ final class AppModel: ObservableObject {
 
     var isSwitchingMode: Bool { pendingDisplayModeChange != nil }
     var isChangingDisplays: Bool { isSwitchingMode || pendingMainDisplayChange != nil }
-    var selectedDisplay: ConnectedDisplay? { topology?.secondaries.first { $0.id == manualDisplayID } }
+    var selectedDisplay: ConnectedDisplay? { topology?.display(for: manualDisplayID) }
+    var isSelectedMainDisplay: Bool {
+        guard let topology, let selected = selectedDisplay else { return false }
+        return selected.id == topology.mainID
+    }
+    var canSetSelectedAsMainDisplay: Bool {
+        guard let topology, let selected = selectedDisplay else { return false }
+        return !isChangingDisplays && selected.id != topology.mainID && topology.mainDisplayChangeError(displayID: selected.id) == nil
+    }
     var canArrangeSelectedDisplay: Bool {
         !isChangingDisplays && snapshot?.secondaries.contains(where: { $0.id == manualDisplayID }) == true
+    }
+
+    func selectDisplay(_ displayID: CGDirectDisplayID) {
+        guard topology?.display(for: displayID) != nil else { return }
+        if manualDisplayID != displayID {
+            manualDisplayID = displayID
+        } else {
+            refreshSelectedDisplaySettings(force: true, refreshCatalog: false)
+        }
+    }
+
+    func refreshForPopoverOpen() {
+        refresh(forceSettingsCatalog: true)
+    }
+
+    func setBrightnessEditing(_ editing: Bool) {
+        isAdjustingBrightness = editing
+        if !editing {
+            refreshSelectedDisplaySettings(force: true, refreshCatalog: false)
+        }
+    }
+
+    func setSelectedBrightness(_ value: Double) {
+        guard let target = selectedDisplay else { return }
+        let clamped = min(max(value, 0), 1)
+        if let current = selectedDisplaySettings, current.displayID == target.id, current.supportsBrightness {
+            selectedDisplaySettings = DisplaySettingsSnapshot(
+                displayID: current.displayID,
+                supportsBrightness: true,
+                brightness: clamped,
+                activeProfileID: current.activeProfileID,
+                availableProfiles: current.availableProfiles
+            )
+        }
+        if let error = applyBrightness(target.id, clamped) {
+            notice = error
+            if !isAdjustingBrightness {
+                refreshSelectedDisplaySettings(force: true, refreshCatalog: false)
+            }
+        } else {
+            lastDisplaySettingsCheck = uptime()
+        }
+    }
+
+    func setSelectedColorProfile(_ profileID: String) {
+        guard !isChangingDisplays, let target = selectedDisplay else { return }
+        guard let current = selectedDisplaySettings, current.displayID == target.id,
+              let profile = current.availableProfiles.first(where: { $0.id == profileID }) else { return }
+        guard current.activeProfileID != profileID else { return }
+        if let error = applyColorProfile(target.id, profile) {
+            notice = error
+        } else {
+            notice = "已切换「\(target.name)」配置文件为 \(profile.name)"
+        }
+        refreshSelectedDisplaySettings(force: true, refreshCatalog: false)
+    }
+
+    func setSelectedRefreshRate(_ modeID: Int32) {
+        guard !isChangingDisplays, !isArranging, let target = selectedDisplay else { return }
+        guard let current = selectedDisplaySettings, current.displayID == target.id,
+              let option = current.availableRefreshRates.first(where: { $0.id == modeID }) else { return }
+        guard current.activeRefreshRateModeID != modeID else { return }
+        if let error = applyRefreshRate(target.id, modeID) {
+            notice = error
+        } else {
+            notice = "已切换「\(target.name)」刷新率为 \(option.label)"
+        }
+        refreshSelectedDisplaySettings(force: true, refreshCatalog: false)
+    }
+
+    private func refreshSelectedDisplaySettings(force: Bool, refreshCatalog: Bool) {
+        guard topology != nil, manualDisplayID != 0 else {
+            if selectedDisplaySettings != nil { selectedDisplaySettings = nil }
+            return
+        }
+        let now = uptime()
+        if !force {
+            guard !isAdjustingBrightness else { return }
+            if selectedDisplaySettings?.displayID == manualDisplayID && now - lastDisplaySettingsCheck < 1.0 {
+                return
+            }
+        }
+        lastDisplaySettingsCheck = now
+        let updated = readDisplaySettings(manualDisplayID, refreshCatalog)
+        if updated != selectedDisplaySettings {
+            selectedDisplaySettings = updated
+        }
     }
 
     var displayedStatus: String {
@@ -177,7 +297,7 @@ final class AppModel: ObservableObject {
             if reason != pauseReason { pauseReason = reason }
         }
     }
-    func refresh() {
+    func refresh(forceSettingsCatalog: Bool = false) {
         // Avoid synchronous WindowServer queries while its configuration lock is
         // held on the worker queue. The completion performs one fresh readback.
         guard !isArranging else { return }
@@ -199,7 +319,13 @@ final class AppModel: ObservableObject {
             invalidateAutomation()
         }
         let selection = newTopology?.selection(preserving: manualDisplayID) ?? 0
-        if selection != manualDisplayID { manualDisplayID = selection }
+        let selectionChanged = selection != manualDisplayID
+        if selectionChanged { manualDisplayID = selection }
+        if !selectionChanged {
+            refreshSelectedDisplaySettings(force: forceSettingsCatalog, refreshCatalog: forceSettingsCatalog)
+        } else if forceSettingsCatalog {
+            refreshSelectedDisplaySettings(force: true, refreshCatalog: true)
+        }
         refreshPendingModeChange()
         refreshPendingMainDisplayChange()
         let granted = CGPreflightListenEventAccess()

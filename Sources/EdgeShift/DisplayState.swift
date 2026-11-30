@@ -18,9 +18,62 @@ struct ConnectedDisplay: Equatable, Identifiable {
     let name: String
     let isActive: Bool
     let mirrorSourceID: CGDirectDisplayID?
+    let isBuiltin: Bool
+
+    init(id: CGDirectDisplayID, bounds: CGRect, name: String,
+         isActive: Bool, mirrorSourceID: CGDirectDisplayID?, isBuiltin: Bool = false) {
+        self.id = id
+        self.bounds = bounds
+        self.name = name
+        self.isActive = isActive
+        self.mirrorSourceID = mirrorSourceID
+        self.isBuiltin = isBuiltin
+    }
 
     var mode: DisplayMode { mirrorSourceID == nil ? .extended : .mirrored }
+    var isMirrored: Bool { mirrorSourceID != nil }
     var item: DisplayItem { DisplayItem(id: id, bounds: bounds, name: name) }
+}
+
+struct DisplayColorProfile: Equatable, Identifiable {
+    static let factoryDefaultID = "factory"
+
+    let id: String
+    let name: String
+    let url: URL?
+    let isFactoryDefault: Bool
+}
+
+struct DisplayRefreshRateOption: Equatable, Identifiable {
+    let id: Int32
+    let hertz: Double
+    let label: String
+}
+
+struct DisplaySettingsSnapshot: Equatable {
+    let displayID: CGDirectDisplayID
+    let supportsBrightness: Bool
+    let brightness: Double?
+    let activeProfileID: String?
+    let availableProfiles: [DisplayColorProfile]
+    let activeRefreshRateModeID: Int32?
+    let availableRefreshRates: [DisplayRefreshRateOption]
+
+    init(displayID: CGDirectDisplayID,
+         supportsBrightness: Bool,
+         brightness: Double?,
+         activeProfileID: String?,
+         availableProfiles: [DisplayColorProfile],
+         activeRefreshRateModeID: Int32? = nil,
+         availableRefreshRates: [DisplayRefreshRateOption] = []) {
+        self.displayID = displayID
+        self.supportsBrightness = supportsBrightness
+        self.brightness = brightness
+        self.activeProfileID = activeProfileID
+        self.availableProfiles = availableProfiles
+        self.activeRefreshRateModeID = activeRefreshRateModeID
+        self.availableRefreshRates = availableRefreshRates
+    }
 }
 
 struct DisplaySnapshot: Equatable {
@@ -39,6 +92,8 @@ struct DisplayTopology: Equatable {
     let displays: [ConnectedDisplay]
     var secondaries: [ConnectedDisplay] { displays.filter { $0.id != mainID } }
     var independentDisplays: [ConnectedDisplay] { displays.filter { $0.isActive && $0.mirrorSourceID == nil } }
+    func display(for id: CGDirectDisplayID) -> ConnectedDisplay? { displays.first { $0.id == id } }
+    func mirrors(of sourceID: CGDirectDisplayID) -> [ConnectedDisplay] { displays.filter { $0.mirrorSourceID == sourceID } }
     func number(for id: CGDirectDisplayID) -> Int { (displays.firstIndex { $0.id == id } ?? -1) + 1 }
 
     var arrangement: DisplaySnapshot? {
@@ -49,7 +104,8 @@ struct DisplayTopology: Equatable {
     }
 
     func selection(preserving id: CGDirectDisplayID) -> CGDirectDisplayID {
-        secondaries.contains(where: { $0.id == id }) ? id : secondaries.first?.id ?? 0
+        if displays.contains(where: { $0.id == id }) { return id }
+        return secondaries.first?.id ?? displays.first?.id ?? 0
     }
 
     func modeChangeError(displayID: CGDirectDisplayID, mode: DisplayMode) -> String? {

@@ -14,11 +14,16 @@ enum DisplayManager {
         guard ids.contains(main) else { return nil }
         let screens = NSScreen.screens
         let displays = ids.map { id in
-            let name = screens.first { ($0.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value == id }?.localizedName ?? "显示器"
+            let isBuiltin = CGDisplayIsBuiltin(id) != 0
+            let screenName = screens.first { ($0.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value == id }?.localizedName
+            let name = screenName
+                ?? (isBuiltin ? "内建显示屏" : DisplaySettingsService.fallbackDisplayName(for: id))
+                ?? "显示器"
             let source = CGDisplayMirrorsDisplay(id)
             return ConnectedDisplay(id: id, bounds: CGDisplayBounds(id), name: name,
                                     isActive: CGDisplayIsActive(id) != 0,
-                                    mirrorSourceID: source == kCGNullDirectDisplay ? nil : source)
+                                    mirrorSourceID: source == kCGNullDirectDisplay ? nil : source,
+                                    isBuiltin: isBuiltin)
         }
         return DisplayTopology(mainID: main, displays: displays)
     }

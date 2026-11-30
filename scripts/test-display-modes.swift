@@ -10,6 +10,8 @@ import Foundation
         DisplayModeChecks.mainDisplayModel(expect: expect)
         DisplayModeChecks.arrangementTransaction(expect: expect)
         DisplayModeChecks.switchRipples(expect: expect)
-        print("Display mode checks passed: main display selection with relative layout, mixed topology, per-display requests, dependency guards, failures, readback, timeout, hot-plug selection and switch ripples.")
+        DisplayModeChecks.selectedDisplaySettings(expect: expect)
+        DisplayModeChecks.diagramLayout(expect: expect)
+        print("Display mode checks passed: main display selection with relative layout, mixed topology, per-display requests, settings, diagram layout, dependency guards, failures, readback, timeout, hot-plug selection and switch ripples.")
     }
 }

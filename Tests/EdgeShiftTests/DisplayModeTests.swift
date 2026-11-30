@@ -22,4 +22,10 @@ final class DisplayModeTests: XCTestCase {
     func testSwitchRipples() {
         DisplayModeChecks.switchRipples { XCTAssertTrue($0, $1) }
     }
+    func testSelectedDisplaySettings() {
+        DisplayModeChecks.selectedDisplaySettings { XCTAssertTrue($0, $1) }
+    }
+    func testDiagramLayout() {
+        DisplayModeChecks.diagramLayout { XCTAssertTrue($0, $1) }
+    }
 }
