@@ -140,7 +140,9 @@ final class AppModel: ObservableObject {
         }
         let timer = Timer(timeInterval: 0.1, repeats: true) { [weak self] _ in self?.tick() }
         self.timer = timer
-        RunLoop.main.add(timer, forMode: .common)
+        // Run in `.default` mode so background polling pauses during native
+        // Picker menu tracking (`.eventTracking`) and cannot interrupt open menus.
+        RunLoop.main.add(timer, forMode: .default)
         NSWorkspace.shared.notificationCenter.addObserver(self, selector: #selector(wake), name: NSWorkspace.didWakeNotification, object: nil)
         NSWorkspace.shared.notificationCenter.addObserver(self, selector: #selector(frontmostChanged), name: NSWorkspace.didActivateApplicationNotification, object: nil)
         NSWorkspace.shared.notificationCenter.addObserver(self, selector: #selector(spaceChanged), name: NSWorkspace.activeSpaceDidChangeNotification, object: nil)

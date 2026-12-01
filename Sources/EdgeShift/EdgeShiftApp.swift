@@ -68,11 +68,11 @@ final class MenuBarController: NSObject, NSApplicationDelegate, NSPopoverDelegat
             popover.performClose(nil)
         } else {
             model.refreshForPopoverOpen()
-            if #available(macOS 14.0, *) {
-                NSApp.activate()
-            } else {
-                NSApp.activate(ignoringOtherApps: true)
-            }
+            // Cooperative `NSApp.activate()` on macOS 14+ does not activate an
+            // `.accessory` menu bar app while another app is frontmost, leaving
+            // the popover non-key so the first click on any Picker flashes its
+            // menu shut as WindowServer activates the app mid-click.
+            NSApp.activate(ignoringOtherApps: true)
             // Create a fresh NSPopover on each open so macOS does not reuse a stale
             // cached window bottom-Y origin when the previous session had a different height.
             let anchorScreen = button.window?.screen ?? NSScreen.main
@@ -99,7 +99,9 @@ final class MenuBarController: NSObject, NSApplicationDelegate, NSPopoverDelegat
                 // Native Picker menus and the status button handle their own clicks.
                 // Returning the event lets the clicked control receive it normally.
                 if let window = event.window {
-                    if window === popover.contentViewController?.view.window || window.level == .popUpMenu {
+                    let popoverWindow = popover.contentViewController?.view.window
+                    if window === popoverWindow || window.parent === popoverWindow ||
+                        window.level.rawValue >= NSWindow.Level.popUpMenu.rawValue {
                         return
                     }
                     if let button = self.statusItem?.button, window === button.window,
@@ -117,6 +119,12 @@ final class MenuBarController: NSObject, NSApplicationDelegate, NSPopoverDelegat
         stopClickMonitors()
         if (notification.object as? NSPopover) === popover {
             popover = nil
+        }
+    }
+
+    func applicationDidBecomeActive(_ notification: Notification) {
+        if let popover, popover.isShown {
+            popover.contentViewController?.view.window?.makeKey()
         }
     }
 
