@@ -15,10 +15,10 @@
   </a>
 </p>
 <p align="center">
-  <a href="https://github.com/drew131382-create/EdgeShift/releases/download/v0.1.9/EdgeShift-0.1.9-experimental.dmg">
-    <img src="https://img.shields.io/badge/下载%20macOS%20DMG-v0.1.9-1677ff?style=for-the-badge&logo=apple&logoColor=white" alt="下载 EdgeShift macOS DMG v0.1.9">
+  <a href="https://github.com/Drew131382/EdgeShift/releases/download/v0.2.0/EdgeShift-0.2.0-experimental.dmg">
+    <img src="https://img.shields.io/badge/下载%20macOS%20DMG-v0.2.0-1677ff?style=for-the-badge&logo=apple&logoColor=white" alt="下载 EdgeShift macOS DMG v0.2.0">
   </a>
-  &nbsp; <a href="https://github.com/drew131382-create/EdgeShift/releases/tag/v0.1.9">查看 Release 说明</a>
+  &nbsp; <a href="https://github.com/Drew131382/EdgeShift/releases/tag/v0.2.0">查看 Release 说明</a>
 </p>
 <p align="center"><sub>Apple Silicon（arm64）· macOS 13 或更新版本</sub></p>
 
