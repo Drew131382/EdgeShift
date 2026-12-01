@@ -7,15 +7,28 @@ enum DisplaySettingsService {
     private typealias CanChangeBrightnessFn = @convention(c) (CGDirectDisplayID) -> Bool
     private typealias GetBrightnessFn = @convention(c) (CGDirectDisplayID, UnsafeMutablePointer<Float>) -> Int32
     private typealias SetBrightnessFn = @convention(c) (CGDirectDisplayID, Float) -> Int32
+    private typealias HasAutoBrightnessFn = @convention(c) (CGDirectDisplayID) -> Bool
+    private typealias GetAutoBrightnessFn = @convention(c) (CGDirectDisplayID, UnsafeMutablePointer<Bool>) -> Int32
+    private typealias SetAutoBrightnessFn = @convention(c) (CGDirectDisplayID, Bool) -> Int32
 
     private struct BrightnessBridge {
         let canChange: CanChangeBrightnessFn?
         let get: GetBrightnessFn?
         let set: SetBrightnessFn?
+        let hasAutoBrightness: HasAutoBrightnessFn?
+        let getAutoBrightness: GetAutoBrightnessFn?
+        let setAutoBrightness: SetAutoBrightnessFn?
 
         static let shared: BrightnessBridge = {
             guard let handle = dlopen("/System/Library/PrivateFrameworks/DisplayServices.framework/DisplayServices", RTLD_LAZY) else {
-                return BrightnessBridge(canChange: nil, get: nil, set: nil)
+                return BrightnessBridge(
+                    canChange: nil,
+                    get: nil,
+                    set: nil,
+                    hasAutoBrightness: nil,
+                    getAutoBrightness: nil,
+                    setAutoBrightness: nil
+                )
             }
             let canChange = dlsym(handle, "DisplayServicesCanChangeBrightness").map {
                 unsafeBitCast($0, to: CanChangeBrightnessFn.self)
@@ -26,7 +39,23 @@ enum DisplaySettingsService {
             let set = dlsym(handle, "DisplayServicesSetBrightness").map {
                 unsafeBitCast($0, to: SetBrightnessFn.self)
             }
-            return BrightnessBridge(canChange: canChange, get: get, set: set)
+            let hasAutoBrightness = dlsym(handle, "DisplayServicesHasAmbientLightCompensation").map {
+                unsafeBitCast($0, to: HasAutoBrightnessFn.self)
+            }
+            let getAutoBrightness = dlsym(handle, "DisplayServicesAmbientLightCompensationEnabled").map {
+                unsafeBitCast($0, to: GetAutoBrightnessFn.self)
+            }
+            let setAutoBrightness = dlsym(handle, "DisplayServicesEnableAmbientLightCompensation").map {
+                unsafeBitCast($0, to: SetAutoBrightnessFn.self)
+            }
+            return BrightnessBridge(
+                canChange: canChange,
+                get: get,
+                set: set,
+                hasAutoBrightness: hasAutoBrightness,
+                getAutoBrightness: getAutoBrightness,
+                setAutoBrightness: setAutoBrightness
+            )
         }()
     }
 
@@ -41,12 +70,15 @@ enum DisplaySettingsService {
 
     static func snapshot(for displayID: CGDirectDisplayID, forceRefreshCatalog: Bool = false) -> DisplaySettingsSnapshot {
         let (supportsBrightness, brightness) = readBrightness(for: displayID)
+        let (supportsAutoBrightness, autoBrightnessEnabled) = readAutoBrightness(for: displayID)
         let (activeProfileID, availableProfiles) = readColorProfiles(for: displayID, forceRefreshCatalog: forceRefreshCatalog)
         let (activeRefreshRateModeID, availableRefreshRates) = readRefreshRates(for: displayID)
         return DisplaySettingsSnapshot(
             displayID: displayID,
             supportsBrightness: supportsBrightness,
             brightness: brightness,
+            supportsAutoBrightness: supportsAutoBrightness,
+            autoBrightnessEnabled: autoBrightnessEnabled,
             activeProfileID: activeProfileID,
             availableProfiles: availableProfiles,
             activeRefreshRateModeID: activeRefreshRateModeID,
@@ -175,6 +207,34 @@ enum DisplaySettingsService {
         let result = set(displayID, clamped)
         guard result == 0 else {
             return "无法调整显示器亮度（\(result)）。"
+        }
+        return nil
+    }
+
+    static func readAutoBrightness(for displayID: CGDirectDisplayID) -> (supported: Bool, enabled: Bool?) {
+        let bridge = BrightnessBridge.shared
+        guard let hasAuto = bridge.hasAutoBrightness,
+              let getAuto = bridge.getAutoBrightness,
+              hasAuto(displayID) else {
+            return (false, nil)
+        }
+        var enabled = false
+        guard getAuto(displayID, &enabled) == 0 else {
+            return (false, nil)
+        }
+        return (true, enabled)
+    }
+
+    static func setAutoBrightness(displayID: CGDirectDisplayID, enabled: Bool) -> String? {
+        let bridge = BrightnessBridge.shared
+        guard let hasAuto = bridge.hasAutoBrightness,
+              let setAuto = bridge.setAutoBrightness,
+              hasAuto(displayID) else {
+            return "该显示器不支持自动控制亮度。"
+        }
+        let result = setAuto(displayID, enabled)
+        guard result == 0 else {
+            return "无法切换自动控制亮度（\(result)）。"
         }
         return nil
     }

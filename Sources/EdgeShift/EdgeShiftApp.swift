@@ -42,14 +42,22 @@ final class MenuBarController: NSObject, NSApplicationDelegate, NSPopoverDelegat
         }
     }
 
-    static func makePopover(model: AppModel) -> NSPopover {
+    static func makePopover(model: AppModel, anchorScreen: NSScreen? = NSScreen.main) -> NSPopover {
+        // Measure once for the anchor screen and lock popover size for the open
+        // session so clicking controls never triggers AppKit popover resize jitter.
+        let maxHeight = max(360, floor((anchorScreen?.visibleFrame.height ?? 800) - 80))
+        let measuringView = NSHostingView(rootView: MenuContentView(model: model))
+        let measuredHeight = ceil(measuringView.fittingSize.height)
+        let popoverHeight = min(max(measuredHeight, 360), maxHeight)
+
         // NSPopover owns the entire frame, material, corners and shadow. Do not
         // replace its shape with a mask on the SwiftUI scroll container.
         let popover = NSPopover()
-        let content = MenuContentController(rootView: ContentView(model: model))
-        content.sizingOptions.insert(.preferredContentSize)
+        let content = MenuContentController(rootView: ContentView(model: model, popoverHeight: popoverHeight))
+        content.sizingOptions = []
         content.onCancel = { [weak popover] in popover?.performClose(nil) }
         popover.contentViewController = content
+        popover.contentSize = NSSize(width: 350, height: popoverHeight)
         popover.behavior = .transient
         return popover
     }
@@ -67,7 +75,8 @@ final class MenuBarController: NSObject, NSApplicationDelegate, NSPopoverDelegat
             }
             // Create a fresh NSPopover on each open so macOS does not reuse a stale
             // cached window bottom-Y origin when the previous session had a different height.
-            let popover = Self.makePopover(model: model)
+            let anchorScreen = button.window?.screen ?? NSScreen.main
+            let popover = Self.makePopover(model: model, anchorScreen: anchorScreen)
             popover.delegate = self
             self.popover = popover
             popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
@@ -132,30 +141,36 @@ private final class MenuContentController: NSHostingController<ContentView> {
 }
 
 struct ContentView: View {
-    @ObservedObject var model: AppModel
-    @StateObject private var menuLayout = MenuLayout()
+    let model: AppModel
+    let popoverHeight: CGFloat
 
     var body: some View {
         ScrollView {
-            menuContent
-                .background(GeometryReader { proxy in
-                    Color.clear.preference(key: MenuContentHeightKey.self, value: proxy.size.height)
-                })
+            MenuContentView(model: model)
         }
-        .frame(width: 350, height: min(menuLayout.contentHeight, max(300, (NSScreen.main?.visibleFrame.height ?? 800) - 60)))
-        .onPreferenceChange(MenuContentHeightKey.self) { height in
-            if height > 0, abs(menuLayout.contentHeight - height) > 0.5 { menuLayout.contentHeight = height }
-        }
+        .frame(width: 350, height: popoverHeight)
     }
+}
 
-    private var menuContent: some View {
+private struct MenuContentView: View {
+    @ObservedObject var model: AppModel
+
+    var body: some View {
         VStack(alignment: .leading, spacing: 16) {
-            HStack(alignment: .center) {
+            HStack(alignment: .center, spacing: 8) {
                 VStack(alignment: .leading, spacing: 3) {
                     Text("EdgeShift").font(.title3.weight(.semibold))
                     Text("显示器设置").font(.caption).foregroundStyle(.secondary)
                 }
                 Spacer()
+                Button {
+                    model.openDisplaySettings()
+                } label: {
+                    Label("系统显示器设置", systemImage: "gearshape")
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .help("打开 macOS 系统设置中的“显示器”界面")
                 Circle().fill(model.automaticReady ? Color.green : Color.orange).frame(width: 8, height: 8)
                     .accessibilityLabel(model.automaticReady ? "自动排列已就绪" : "自动排列未就绪或已暂停")
             }
@@ -176,6 +191,8 @@ struct ContentView: View {
                     .frame(height: 156)
                 Text(diagramHint)
                     .font(.caption).foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .frame(maxWidth: .infinity, minHeight: 28, alignment: .topLeading)
                 selectedDisplayControls
             } else {
                 ContentUnavailableViewCompat(
@@ -242,7 +259,8 @@ struct ContentView: View {
                 Button("退出 EdgeShift") { NSApplication.shared.terminate(nil) }.buttonStyle(.plain).foregroundStyle(.secondary)
             }.font(.caption)
         }
-        .padding(18).frame(width: 350)
+        .padding(18)
+        .frame(width: 350, alignment: .topLeading)
     }
 
     private var diagramHint: String {
@@ -262,6 +280,45 @@ struct ContentView: View {
         if display.id == topology.mainID { return "主屏" }
         if display.isMirrored { return "镜像" }
         return "扩展"
+    }
+
+    private func usageLabel(_ usage: DisplayUsage, in topology: DisplayTopology) -> String {
+        switch usage {
+        case .main:
+            return "主显示器"
+        case .extended:
+            return "扩展显示器"
+        case .mirror(let sourceID):
+            let name = topology.display(for: sourceID)?.name ?? "显示器"
+            return "镜像 \(topology.number(for: sourceID)) · \(name)"
+        case .stopMirroring:
+            return "停止镜像（扩展）"
+        }
+    }
+
+    private func selectedDisplayDescription(for selected: ConnectedDisplay, in topology: DisplayTopology) -> String {
+        if model.isSwitchingMode {
+            return "正在切换显示用途…"
+        }
+        if model.pendingMainDisplayChange != nil {
+            return "正在切换主显示器…"
+        }
+        if selected.id == topology.mainID {
+            let mirrors = topology.mirrors(of: selected.id)
+            if !mirrors.isEmpty {
+                let names = mirrors.map { "\(topology.number(for: $0.id)) · \($0.name)" }.joined(separator: "、")
+                return "当前为主显示器；\(names) 正在镜像此屏幕。"
+            }
+            if topology.displays.count < 2 {
+                return "当前为主显示器（连接更多显示器后可切换用途）。"
+            }
+            return "当前为主显示器（菜单栏与 Dock 所在屏幕）。"
+        }
+        if let sourceID = selected.mirrorSourceID {
+            let sourceName = topology.displays.first(where: { $0.id == sourceID })?.name ?? "显示器"
+            return "正在镜像\(sourceID == topology.mainID ? "主屏" : "屏幕") \(topology.number(for: sourceID)) · \(sourceName)；切回扩展后可独立排列或设为主显示器。"
+        }
+        return "扩展使用独立桌面；也可切换为主显示器或镜像其他屏幕。"
     }
 
     @ViewBuilder private var selectedDisplayControls: some View {
@@ -291,69 +348,37 @@ struct ContentView: View {
                     }
                 }
 
-                if selected.id == topology.mainID {
-                    let mirrors = topology.mirrors(of: selected.id)
-                    if model.pendingMainDisplayChange != nil {
-                        Text("正在切换主显示器…")
-                            .font(.caption).foregroundStyle(.secondary)
-                    } else if !mirrors.isEmpty {
-                        let names = mirrors.map { "\(topology.number(for: $0.id)) · \($0.name)" }.joined(separator: "、")
-                        Text("当前为主显示器；\(names) 正在镜像此屏幕。")
-                            .font(.caption).foregroundStyle(.secondary)
-                    } else {
-                        Text("当前为主显示器（菜单栏与 Dock 所在屏幕）。")
-                            .font(.caption).foregroundStyle(.secondary)
-                    }
-                } else {
-                    Picker("显示模式", selection: Binding(
-                        get: { model.selectedDisplay?.mode ?? .extended },
-                        set: { model.setDisplayMode($0) }
+                let usages = topology.availableUsages(for: selected.id)
+                if !usages.isEmpty, let currentUsage = topology.usage(for: selected.id) {
+                    Picker("用途", selection: Binding(
+                        get: { model.topology?.usage(for: selected.id) ?? currentUsage },
+                        set: { model.setDisplayUsage($0) }
                     )) {
-                        ForEach(DisplayMode.allCases, id: \.self) { mode in
-                            Text(mode.rawValue).tag(mode)
+                        ForEach(usages, id: \.self) { usage in
+                            Text(usageLabel(usage, in: topology)).tag(usage)
                         }
                     }
-                    .pickerStyle(.segmented)
                     .disabled(model.isChangingDisplays)
+                }
 
-                    if model.isSwitchingMode {
-                        Text("正在切换显示模式…")
-                            .font(.caption).foregroundStyle(.secondary)
-                    } else if model.pendingMainDisplayChange != nil {
-                        Text("正在切换主显示器…")
-                            .font(.caption).foregroundStyle(.secondary)
-                    } else if let sourceID = selected.mirrorSourceID {
-                        let sourceName = topology.displays.first(where: { $0.id == sourceID })?.name ?? "显示器"
-                        Text("正在镜像\(sourceID == topology.mainID ? "主屏" : "屏幕") \(topology.number(for: sourceID)) · \(sourceName)；切回扩展后可独立排列或设为主显示器。")
-                            .font(.caption).foregroundStyle(.secondary)
-                    } else {
-                        Text("扩展使用独立桌面；复制将镜像当前主屏内容。")
-                            .font(.caption).foregroundStyle(.secondary)
-                    }
+                Text(selectedDisplayDescription(for: selected, in: topology))
+                    .font(.caption).foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .frame(maxWidth: .infinity, minHeight: 28, alignment: .topLeading)
 
-                    if selected.mode == .extended {
-                        Button {
-                            model.setMainDisplay(selected.id)
-                        } label: {
-                            Label("设为主显示器", systemImage: "menubar.rectangle")
-                                .frame(maxWidth: .infinity)
+                if selected.id != topology.mainID && selected.mode == .extended {
+                    VStack(spacing: 8) {
+                        HStack(spacing: 8) {
+                            moveButton("移到上方", icon: "arrow.up", side: .top)
+                            moveButton("移到下方", icon: "arrow.down", side: .bottom)
                         }
-                        .buttonStyle(.bordered)
-                        .disabled(!model.canSetSelectedAsMainDisplay)
-
-                        VStack(spacing: 8) {
-                            HStack(spacing: 8) {
-                                moveButton("移到上方", icon: "arrow.up", side: .top)
-                                moveButton("移到下方", icon: "arrow.down", side: .bottom)
-                            }
-                            HStack(spacing: 8) {
-                                moveButton("移到左侧", icon: "arrow.left", side: .left)
-                                moveButton("移到右侧", icon: "arrow.right", side: .right)
-                            }
+                        HStack(spacing: 8) {
+                            moveButton("移到左侧", icon: "arrow.left", side: .left)
+                            moveButton("移到右侧", icon: "arrow.right", side: .right)
                         }
-                        .buttonStyle(.bordered)
-                        .disabled(!model.canArrangeSelectedDisplay)
                     }
+                    .buttonStyle(.bordered)
+                    .disabled(!model.canArrangeSelectedDisplay)
                 }
 
                 selectedDisplayHardwareControls(for: selected)
@@ -364,11 +389,11 @@ struct ContentView: View {
     @ViewBuilder private func selectedDisplayHardwareControls(for selected: ConnectedDisplay) -> some View {
         if let settings = model.selectedDisplaySettings, settings.displayID == selected.id {
             if settings.supportsBrightness, let brightness = settings.brightness {
-                VStack(alignment: .leading, spacing: 4) {
+                VStack(alignment: .leading, spacing: 6) {
                     HStack {
                         Text("亮度")
                         Spacer()
-                        Text("\(Int((brightness * 100).rounded()))%")
+                        Text(settings.isBlackedOut ? "已熄灭" : "\(Int((brightness * 100).rounded()))%")
                             .font(.caption.monospacedDigit())
                             .foregroundStyle(.secondary)
                     }
@@ -390,7 +415,12 @@ struct ContentView: View {
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     }
+                    if selected.isBuiltin {
+                        builtinBrightnessButtons(settings: settings)
+                    }
                 }
+            } else if selected.isBuiltin && settings.supportsAutoBrightness {
+                builtinBrightnessButtons(settings: settings)
             }
 
             if !settings.availableRefreshRates.isEmpty {
@@ -419,21 +449,56 @@ struct ContentView: View {
         }
     }
 
+    @ViewBuilder private func builtinBrightnessButtons(settings: DisplaySettingsSnapshot) -> some View {
+        HStack(spacing: 8) {
+            if settings.supportsBrightness {
+                let blackedOut = settings.isBlackedOut
+                hardwareToggleButton(
+                    title: blackedOut ? "已熄灭" : "熄灭",
+                    icon: blackedOut ? "moon.fill" : "moon",
+                    isActive: blackedOut,
+                    help: blackedOut ? "点击恢复内建显示屏亮度" : "关闭内建显示屏背光以熄灭屏幕"
+                ) {
+                    model.toggleSelectedDisplayBlackout()
+                }
+            }
+            if settings.supportsAutoBrightness {
+                let autoEnabled = settings.autoBrightnessEnabled ?? false
+                hardwareToggleButton(
+                    title: "自动控制亮度",
+                    icon: autoEnabled ? "sun.max.fill" : "sun.max",
+                    isActive: autoEnabled,
+                    help: autoEnabled ? "当前已开启自动调节亮度，点击关闭" : "根据环境光自动调节内建显示屏亮度"
+                ) {
+                    model.toggleSelectedAutoBrightness()
+                }
+            }
+        }
+        .disabled(model.isChangingDisplays)
+    }
+
+    private func hardwareToggleButton(
+        title: String,
+        icon: String,
+        isActive: Bool,
+        help: String,
+        action: @escaping () -> Void
+    ) -> some View {
+        Toggle(isOn: Binding(get: { isActive }, set: { _ in action() })) {
+            Label(title, systemImage: icon)
+                .lineLimit(1)
+                .frame(maxWidth: .infinity)
+        }
+        .toggleStyle(.button)
+        .help(help)
+    }
+
     private func moveButton(_ title: String, icon: String, side: Side) -> some View {
         Button { model.move(side) } label: {
             Label(title, systemImage: icon).frame(maxWidth: .infinity)
         }
         .accessibilityLabel(title)
     }
-}
-
-private final class MenuLayout: ObservableObject {
-    @Published var contentHeight: CGFloat = 760
-}
-
-private struct MenuContentHeightKey: PreferenceKey {
-    static var defaultValue: CGFloat = 0
-    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) { value = max(value, nextValue()) }
 }
 
 struct ContentUnavailableViewCompat: View {
@@ -482,7 +547,7 @@ struct ArrangementView: View {
                         .zIndex(90)
                 }
 
-                ForEach(layout.nodes) { node in
+                ForEach(layout.nodes.sorted { $0.number < $1.number }) { node in
                     let isDraggingThis = activeDrag?.displayID == node.id
                     let drawFrame = isDraggingThis ? activeDrag!.draggedFrame : node.frame
                     displayCard(node, size: drawFrame.size, isDragging: isDraggingThis)

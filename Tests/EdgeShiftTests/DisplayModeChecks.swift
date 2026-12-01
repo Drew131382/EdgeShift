@@ -384,11 +384,15 @@ enum DisplayModeChecks {
         ]
 
         var brightnessByDisplay: [CGDirectDisplayID: Double] = [2: 0.45]
+        var autoBrightnessByDisplay: [CGDirectDisplayID: Bool] = [2: true]
         var activeProfileByDisplay: [CGDirectDisplayID: String] = [1: p3Profile.id, 2: factoryProfile.id, 3: srgbProfile.id]
         var activeRateByDisplay: [CGDirectDisplayID: Int32] = [1: 88, 2: 14, 3: 72]
         var brightnessWrites: [(CGDirectDisplayID, Double)] = []
+        var autoBrightnessWrites: [(CGDirectDisplayID, Bool)] = []
         var profileWrites: [(CGDirectDisplayID, String)] = []
         var rateWrites: [(CGDirectDisplayID, Int32)] = []
+        var brightnessFailure: String?
+        var autoBrightnessFailure: String?
         var profileFailure: String?
         var rateFailure: String?
 
@@ -401,6 +405,8 @@ enum DisplayModeChecks {
                     displayID: id,
                     supportsBrightness: id == 2,
                     brightness: brightnessByDisplay[id],
+                    supportsAutoBrightness: id == 2,
+                    autoBrightnessEnabled: autoBrightnessByDisplay[id],
                     activeProfileID: activeProfileByDisplay[id],
                     availableProfiles: [factoryProfile, p3Profile, srgbProfile],
                     activeRefreshRateModeID: activeRateByDisplay[id],
@@ -409,7 +415,14 @@ enum DisplayModeChecks {
             },
             applyBrightness: { id, value in
                 brightnessWrites.append((id, value))
+                if let brightnessFailure { return brightnessFailure }
                 brightnessByDisplay[id] = value
+                return nil
+            },
+            applyAutoBrightness: { id, enabled in
+                autoBrightnessWrites.append((id, enabled))
+                if let autoBrightnessFailure { return autoBrightnessFailure }
+                autoBrightnessByDisplay[id] = enabled
                 return nil
             },
             applyColorProfile: { id, profile in
@@ -431,19 +444,69 @@ enum DisplayModeChecks {
                "初始可选中处于镜像状态的内建显示屏")
         expect(model.selectedDisplaySettings?.supportsBrightness == true && model.selectedDisplaySettings?.brightness == 0.45,
                "选中内建镜像屏时加载原生亮度")
+        expect(model.selectedDisplaySettings?.supportsAutoBrightness == true && model.selectedDisplaySettings?.autoBrightnessEnabled == true,
+               "选中内建镜像屏时加载自动控制亮度状态")
         expect(model.selectedDisplaySettings?.activeProfileID == factoryProfile.id,
                "选中内建镜像屏时加载对应颜色描述文件")
 
-        // Slider editing blocks external poll overwrite until editing ends.
+        // Slider editing blocks external poll overwrite until editing ends and preserves other settings.
         model.setBrightnessEditing(true)
         model.setSelectedBrightness(0.8)
         expect(brightnessWrites.last?.0 == 2 && brightnessWrites.last?.1 == 0.8, "拖动亮度滑块写入当前选中内建屏")
+        expect(model.selectedDisplaySettings?.availableRefreshRates.count == 1 && model.selectedDisplaySettings?.autoBrightnessEnabled == true,
+               "拖动亮度滑块时不丢失刷新率与自动亮度状态")
         brightnessByDisplay[2] = 0.2
         now += 2.0
         model.refresh()
         expect(model.selectedDisplaySettings?.brightness == 0.8, "拖动滑块期间不被外部轮询回写覆盖")
         model.setBrightnessEditing(false)
         expect(model.selectedDisplaySettings?.brightness == 0.2, "松开滑块后恢复同步系统真实亮度")
+
+        // Blackout turns off auto-brightness and sets brightness to 0, then restores both on second click.
+        brightnessByDisplay[2] = 0.62
+        autoBrightnessByDisplay[2] = true
+        now += 2.0
+        model.refresh()
+        model.toggleSelectedDisplayBlackout()
+        expect(model.selectedDisplaySettings?.isBlackedOut == true && brightnessByDisplay[2] == 0 && autoBrightnessByDisplay[2] == false,
+               "点击熄灭时关闭自动亮度并将内建屏背光降至 0")
+        model.toggleSelectedDisplayBlackout()
+        expect(model.selectedDisplaySettings?.isBlackedOut == false && brightnessByDisplay[2] == 0.62 && autoBrightnessByDisplay[2] == true,
+               "再次点击已熄灭按钮恢复熄灭前的亮度与自动控制亮度状态")
+
+        // Rollback auto-brightness if blackout brightness write fails.
+        brightnessFailure = "模拟亮度写入失败"
+        model.toggleSelectedDisplayBlackout()
+        expect(autoBrightnessByDisplay[2] == true && brightnessByDisplay[2] == 0.62 && model.notice == "模拟亮度写入失败",
+               "熄灭写入亮度失败时自动回滚自动亮度开关")
+        brightnessFailure = nil
+
+        // Toggle auto-brightness directly off and back on, including waking from blackout.
+        model.toggleSelectedAutoBrightness()
+        expect(autoBrightnessByDisplay[2] == false && model.selectedDisplaySettings?.autoBrightnessEnabled == false,
+               "点击自动控制亮度可单独关闭自动亮度")
+        model.toggleSelectedDisplayBlackout()
+        expect(model.selectedDisplaySettings?.isBlackedOut == true && brightnessByDisplay[2] == 0,
+               "关闭自动亮度后仍可正常熄灭内建屏")
+        model.toggleSelectedAutoBrightness()
+        expect(autoBrightnessByDisplay[2] == true && model.selectedDisplaySettings?.isBlackedOut == false && brightnessByDisplay[2] == 0.62,
+               "熄灭状态下开启自动控制亮度时同步点亮屏幕并启用自动亮度")
+
+        // External wake (e.g. keyboard F2) while blacked out clears saved auto-brightness restore flag.
+        model.toggleSelectedDisplayBlackout()
+        expect(model.selectedDisplaySettings?.isBlackedOut == true && autoBrightnessByDisplay[2] == false, "再次熄灭内建屏")
+        brightnessByDisplay[2] = 0.35
+        now += 2.0
+        model.refresh()
+        expect(model.selectedDisplaySettings?.isBlackedOut == false && autoBrightnessByDisplay[2] == false,
+               "外部快捷键唤醒屏幕后自动退出熄灭状态且不强行改回自动亮度")
+
+        // Auto-brightness write failure reports notice and keeps real state.
+        autoBrightnessFailure = "模拟自动亮度写入失败"
+        model.toggleSelectedAutoBrightness()
+        expect(model.notice == "模拟自动亮度写入失败" && model.selectedDisplaySettings?.autoBrightnessEnabled == false,
+               "自动亮度写入失败时显示错误并保留真实状态")
+        autoBrightnessFailure = nil
 
         // Switch profile on built-in display.
         model.setSelectedColorProfile(p3Profile.id)
@@ -452,6 +515,11 @@ enum DisplayModeChecks {
 
         // Click main display: settings follow main display (no brightness, own profile & refresh rates).
         model.selectDisplay(1)
+        let writesBeforeExternal = brightnessWrites.count + autoBrightnessWrites.count
+        model.toggleSelectedDisplayBlackout()
+        model.toggleSelectedAutoBrightness()
+        expect(brightnessWrites.count + autoBrightnessWrites.count == writesBeforeExternal,
+               "外接显示器不响应内建屏熄灭与自动亮度按钮")
         expect(model.isSelectedMainDisplay && model.selectedDisplaySettings?.displayID == 1, "点击主屏切换整个设置区到主屏")
         expect(model.selectedDisplaySettings?.supportsBrightness == false && model.selectedDisplaySettings?.activeProfileID == p3Profile.id,
                "主屏不支持原生亮度时不展示亮度并显示主屏配置文件")
@@ -473,6 +541,53 @@ enum DisplayModeChecks {
         model.setSelectedRefreshRate(75)
         expect(model.notice == "模拟刷新率写入失败" && model.selectedDisplaySettings?.activeRefreshRateModeID == 72,
                "刷新率切换失败时提示错误并回读原值")
+
+        // Verify DisplayUsage options and main-display usage switching (including built-in as main).
+        let builtinMain = ConnectedDisplay(id: 1, bounds: CGRect(x: 0, y: 0, width: 1512, height: 982),
+                                           name: "内建显示屏", isActive: true, mirrorSourceID: nil, isBuiltin: true)
+        let extDisplay = display(2, origin: CGPoint(x: 1512, y: 0))
+        var usageTopo: DisplayTopology? = topology([builtinMain, extDisplay], mainID: 1)
+        expect(usageTopo!.availableUsages(for: 1) == [.main, .extended, .mirror(sourceID: 2)],
+               "内建显示屏为主屏时仍可选主显示器、扩展显示器或镜像外接屏")
+        var mainMirrorCalls: [(CGDirectDisplayID, CGDirectDisplayID?)] = []
+        var promotedMainCalls: [CGDirectDisplayID] = []
+        let usageModel = AppModel(
+            defaults: defaults,
+            startsServices: false,
+            readTopology: { usageTopo },
+            applyMirrorSource: { _, id, src in mainMirrorCalls.append((id, src)); return nil },
+            applyMainDisplay: { _, id in promotedMainCalls.append(id); return nil },
+            uptime: { now }
+        )
+        usageModel.selectDisplay(1)
+        usageModel.setDisplayUsage(.extended)
+        expect(promotedMainCalls == [2], "将主屏（内建屏）用途改为扩展显示器时，自动将另一独立屏设为主屏")
+        usageTopo = topology([
+            ConnectedDisplay(id: 1, bounds: CGRect(x: -1512, y: 0, width: 1512, height: 982),
+                             name: "内建显示屏", isActive: true, mirrorSourceID: nil, isBuiltin: true),
+            display(2, origin: .zero)
+        ], mainID: 2)
+        usageModel.refresh()
+        expect(!usageModel.isChangingDisplays && usageModel.topology?.usage(for: 1) == .extended,
+               "回读确认内建显示屏已切换为扩展显示器")
+
+        // Reset back to built-in as main and switch it directly to mirror external display 2.
+        usageTopo = topology([builtinMain, extDisplay], mainID: 1)
+        usageModel.refresh()
+        usageModel.selectDisplay(1)
+        usageModel.setDisplayUsage(.mirror(sourceID: 2))
+        expect(mainMirrorCalls.count == 1 && mainMirrorCalls[0].0 == 1 && mainMirrorCalls[0].1 == 2 && usageModel.isSwitchingMode,
+               "主屏（内建屏）可直接切换用途为镜像外接屏")
+        usageTopo = topology([
+            ConnectedDisplay(id: 1, bounds: CGRect(x: 0, y: 0, width: 1920, height: 1080),
+                             name: "内建显示屏", isActive: false, mirrorSourceID: 2, isBuiltin: true),
+            display(2, origin: .zero)
+        ], mainID: 2)
+        usageModel.refresh()
+        expect(!usageModel.isSwitchingMode && usageModel.topology?.usage(for: 1) == .mirror(sourceID: 2),
+               "回读确认内建显示屏已镜像外接屏且外接屏成为主屏")
+        expect(usageTopo!.availableUsages(for: 2) == [.main, .stopMirroring],
+               "全镜像时主屏的用途支持一键停止镜像")
     }
 
     static func diagramLayout(expect: (Bool, String) -> Void) {

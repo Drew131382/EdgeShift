@@ -52,6 +52,68 @@ enum DisplayManager {
         return nil
     }
 
+    static func setMirrorSource(_ topology: DisplayTopology, displayID: CGDirectDisplayID, sourceID: CGDirectDisplayID?,
+                                readTopology: () -> DisplayTopology? = DisplayManager.topology,
+                                applyMirror: (CGDirectDisplayID, CGDirectDisplayID) -> String? = DisplayManager.configureMirror,
+                                applyMainMirror: ([DisplayOrigin], CGDirectDisplayID, CGDirectDisplayID) -> String? = DisplayManager.configureMainMirror) -> String? {
+        guard readTopology() == topology else { return "显示器状态已改变，请重试。" }
+        if let error = topology.mirrorSourceChangeError(displayID: displayID, sourceID: sourceID) { return error }
+        guard let target = topology.display(for: displayID) else { return "找不到目标显示器，请重新选择。" }
+        if target.mirrorSourceID == sourceID { return nil }
+        if displayID == topology.mainID {
+            guard let newMainID = sourceID,
+                  let origins = topology.originsForMirroringMain(to: newMainID) else {
+                return "显示器坐标超出可配置范围。"
+            }
+            return applyMainMirror(origins, displayID, newMainID)
+        }
+        return applyMirror(displayID, sourceID ?? kCGNullDirectDisplay)
+    }
+
+    static func stopMirroring(of sourceID: CGDirectDisplayID, in topology: DisplayTopology,
+                              readTopology: () -> DisplayTopology? = DisplayManager.topology,
+                              applyStop: ([CGDirectDisplayID]) -> String? = DisplayManager.configureStopMirroring) -> String? {
+        guard readTopology() == topology else { return "显示器状态已改变，请重试。" }
+        let mirroredIDs = topology.mirrors(of: sourceID).map(\.id)
+        guard !mirroredIDs.isEmpty else { return nil }
+        return applyStop(mirroredIDs)
+    }
+
+    private static func configureMainMirror(_ origins: [DisplayOrigin], mirroredDisplayID: CGDirectDisplayID, sourceID: CGDirectDisplayID) -> String? {
+        var config: CGDisplayConfigRef?
+        guard CGBeginDisplayConfiguration(&config) == .success, let config else { return "无法开始显示器配置。" }
+        for origin in origins {
+            let result = CGConfigureDisplayOrigin(config, origin.displayID, origin.x, origin.y)
+            guard result == .success else {
+                CGCancelDisplayConfiguration(config)
+                return "无法切换主显示器位置（\(result.rawValue)）。"
+            }
+        }
+        let mirrorResult = CGConfigureDisplayMirrorOfDisplay(config, mirroredDisplayID, sourceID)
+        guard mirrorResult == .success else {
+            CGCancelDisplayConfiguration(config)
+            return "无法设置镜像关系（\(mirrorResult.rawValue)）。"
+        }
+        let complete = CGCompleteDisplayConfiguration(config, .permanently)
+        guard complete == .success else { return "无法应用镜像设置（\(complete.rawValue)）。" }
+        return nil
+    }
+
+    private static func configureStopMirroring(_ displayIDs: [CGDirectDisplayID]) -> String? {
+        var config: CGDisplayConfigRef?
+        guard CGBeginDisplayConfiguration(&config) == .success, let config else { return "无法开始显示器配置。" }
+        for displayID in displayIDs {
+            let result = CGConfigureDisplayMirrorOfDisplay(config, displayID, kCGNullDirectDisplay)
+            guard result == .success else {
+                CGCancelDisplayConfiguration(config)
+                return "无法停止镜像（\(result.rawValue)）。"
+            }
+        }
+        let complete = CGCompleteDisplayConfiguration(config, .permanently)
+        guard complete == .success else { return "无法应用停止镜像设置（\(complete.rawValue)）。" }
+        return nil
+    }
+
     static func setMainDisplay(_ topology: DisplayTopology, displayID: CGDirectDisplayID,
                                readTopology: () -> DisplayTopology? = DisplayManager.topology,
                                applyOrigins: ([DisplayOrigin]) -> String? = DisplayManager.configureMainDisplayOrigins) -> String? {

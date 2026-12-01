@@ -56,10 +56,13 @@ final class AppModel: ObservableObject {
     private let startsServices: Bool
     private let readTopology: () -> DisplayTopology?
     private let applyDisplayMode: (DisplayTopology, CGDirectDisplayID, DisplayMode) -> String?
+    private let applyMirrorSource: (DisplayTopology, CGDirectDisplayID, CGDirectDisplayID?) -> String?
+    private let applyStopMirroring: (DisplayTopology, CGDirectDisplayID) -> String?
     private let applyMainDisplay: (DisplayTopology, CGDirectDisplayID) -> String?
     private let applyArrangement: ArrangeOperation
     private let readDisplaySettings: (CGDirectDisplayID, Bool) -> DisplaySettingsSnapshot
     private let applyBrightness: (CGDirectDisplayID, Double) -> String?
+    private let applyAutoBrightness: (CGDirectDisplayID, Bool) -> String?
     private let applyColorProfile: (CGDirectDisplayID, DisplayColorProfile) -> String?
     private let applyRefreshRate: (CGDirectDisplayID, Int32) -> String?
     private let onSwitchRipple: ((SwitchRippleEvent) -> Void)?
@@ -84,6 +87,10 @@ final class AppModel: ObservableObject {
          readTopology: @escaping () -> DisplayTopology? = DisplayManager.topology,
          applyDisplayMode: @escaping (DisplayTopology, CGDirectDisplayID, DisplayMode) -> String? = {
              DisplayManager.setMode($0, displayID: $1, mode: $2)
+         }, applyMirrorSource: @escaping (DisplayTopology, CGDirectDisplayID, CGDirectDisplayID?) -> String? = {
+             DisplayManager.setMirrorSource($0, displayID: $1, sourceID: $2)
+         }, applyStopMirroring: @escaping (DisplayTopology, CGDirectDisplayID) -> String? = {
+             DisplayManager.stopMirroring(of: $1, in: $0)
          }, applyMainDisplay: @escaping (DisplayTopology, CGDirectDisplayID) -> String? = {
              DisplayManager.setMainDisplay($0, displayID: $1)
          }, applyArrangement: @escaping ArrangeOperation = {
@@ -92,6 +99,8 @@ final class AppModel: ObservableObject {
              DisplaySettingsService.snapshot(for: $0, forceRefreshCatalog: $1)
          }, applyBrightness: @escaping (CGDirectDisplayID, Double) -> String? = {
              DisplaySettingsService.setBrightness(displayID: $0, value: $1)
+         }, applyAutoBrightness: @escaping (CGDirectDisplayID, Bool) -> String? = {
+             DisplaySettingsService.setAutoBrightness(displayID: $0, enabled: $1)
          }, applyColorProfile: @escaping (CGDirectDisplayID, DisplayColorProfile) -> String? = {
              DisplaySettingsService.setColorProfile(displayID: $0, profile: $1)
          }, applyRefreshRate: @escaping (CGDirectDisplayID, Int32) -> String? = {
@@ -102,10 +111,13 @@ final class AppModel: ObservableObject {
         self.startsServices = startsServices
         self.readTopology = readTopology
         self.applyDisplayMode = applyDisplayMode
+        self.applyMirrorSource = applyMirrorSource
+        self.applyStopMirroring = applyStopMirroring
         self.applyMainDisplay = applyMainDisplay
         self.applyArrangement = applyArrangement
         self.readDisplaySettings = readDisplaySettings
         self.applyBrightness = applyBrightness
+        self.applyAutoBrightness = applyAutoBrightness
         self.applyColorProfile = applyColorProfile
         self.applyRefreshRate = applyRefreshRate
         self.onSwitchRipple = onSwitchRipple
@@ -180,17 +192,19 @@ final class AppModel: ObservableObject {
         }
     }
 
+    private static let savedBuiltinBrightnessKey = "savedBuiltinBrightness"
+    private static let savedBuiltinAutoBrightnessKey = "savedBuiltinAutoBrightness"
+    private static let defaultRestoredBrightness: Double = 0.5
+
     func setSelectedBrightness(_ value: Double) {
         guard let target = selectedDisplay else { return }
         let clamped = min(max(value, 0), 1)
         if let current = selectedDisplaySettings, current.displayID == target.id, current.supportsBrightness {
-            selectedDisplaySettings = DisplaySettingsSnapshot(
-                displayID: current.displayID,
-                supportsBrightness: true,
-                brightness: clamped,
-                activeProfileID: current.activeProfileID,
-                availableProfiles: current.availableProfiles
-            )
+            selectedDisplaySettings = current.replacing(brightness: clamped)
+        }
+        if target.isBuiltin && clamped > DisplaySettingsSnapshot.blackoutBrightnessThreshold {
+            defaults.set(clamped, forKey: Self.savedBuiltinBrightnessKey)
+            defaults.removeObject(forKey: Self.savedBuiltinAutoBrightnessKey)
         }
         if let error = applyBrightness(target.id, clamped) {
             notice = error
@@ -200,6 +214,98 @@ final class AppModel: ObservableObject {
         } else {
             lastDisplaySettingsCheck = uptime()
         }
+    }
+
+    func toggleSelectedDisplayBlackout() {
+        guard !isChangingDisplays, let target = selectedDisplay, target.isBuiltin else { return }
+        guard let current = selectedDisplaySettings, current.displayID == target.id,
+              current.supportsBrightness, let currentBrightness = current.brightness else { return }
+
+        if current.isBlackedOut {
+            let restoreBrightness = restoredBuiltinBrightness()
+            if let error = applyBrightness(target.id, restoreBrightness) {
+                notice = error
+                refreshSelectedDisplaySettings(force: true, refreshCatalog: false)
+                return
+            }
+            let shouldRestoreAuto = defaults.bool(forKey: Self.savedBuiltinAutoBrightnessKey)
+            defaults.removeObject(forKey: Self.savedBuiltinAutoBrightnessKey)
+            var updatedAuto = current.autoBrightnessEnabled
+            if shouldRestoreAuto && current.supportsAutoBrightness {
+                if let autoError = applyAutoBrightness(target.id, true) {
+                    notice = "已点亮「\(target.name)」，但恢复自动控制亮度失败：\(autoError)"
+                } else {
+                    updatedAuto = true
+                    notice = "已点亮「\(target.name)」"
+                }
+            } else {
+                notice = "已点亮「\(target.name)」"
+            }
+            selectedDisplaySettings = current.replacing(brightness: restoreBrightness, autoBrightnessEnabled: updatedAuto)
+            lastDisplaySettingsCheck = uptime()
+        } else {
+            if currentBrightness > DisplaySettingsSnapshot.blackoutBrightnessThreshold {
+                defaults.set(currentBrightness, forKey: Self.savedBuiltinBrightnessKey)
+            }
+            let hadAutoBrightness = current.supportsAutoBrightness && current.autoBrightnessEnabled == true
+            if hadAutoBrightness {
+                if let autoError = applyAutoBrightness(target.id, false) {
+                    notice = autoError
+                    refreshSelectedDisplaySettings(force: true, refreshCatalog: false)
+                    return
+                }
+            }
+            if let error = applyBrightness(target.id, 0) {
+                if hadAutoBrightness {
+                    _ = applyAutoBrightness(target.id, true)
+                }
+                notice = error
+                refreshSelectedDisplaySettings(force: true, refreshCatalog: false)
+                return
+            }
+            defaults.set(hadAutoBrightness, forKey: Self.savedBuiltinAutoBrightnessKey)
+            selectedDisplaySettings = current.replacing(
+                brightness: 0,
+                autoBrightnessEnabled: hadAutoBrightness ? false : current.autoBrightnessEnabled
+            )
+            lastDisplaySettingsCheck = uptime()
+            notice = "已熄灭「\(target.name)」"
+        }
+    }
+
+    func toggleSelectedAutoBrightness() {
+        guard !isChangingDisplays, let target = selectedDisplay, target.isBuiltin else { return }
+        guard let current = selectedDisplaySettings, current.displayID == target.id,
+              current.supportsAutoBrightness, let currentEnabled = current.autoBrightnessEnabled else { return }
+
+        let nextEnabled = !currentEnabled
+        if let error = applyAutoBrightness(target.id, nextEnabled) {
+            notice = error
+            refreshSelectedDisplaySettings(force: true, refreshCatalog: false)
+            return
+        }
+
+        defaults.removeObject(forKey: Self.savedBuiltinAutoBrightnessKey)
+
+        var updatedBrightness = current.brightness
+        if nextEnabled && current.isBlackedOut {
+            let restoreBrightness = restoredBuiltinBrightness()
+            if applyBrightness(target.id, restoreBrightness) == nil {
+                updatedBrightness = restoreBrightness
+            }
+        }
+
+        selectedDisplaySettings = current.replacing(brightness: updatedBrightness, autoBrightnessEnabled: nextEnabled)
+        lastDisplaySettingsCheck = uptime()
+        notice = nextEnabled ? "已开启「\(target.name)」自动控制亮度" : "已关闭「\(target.name)」自动控制亮度"
+    }
+
+    private func restoredBuiltinBrightness() -> Double {
+        let saved = defaults.object(forKey: Self.savedBuiltinBrightnessKey) as? Double ?? Self.defaultRestoredBrightness
+        if saved <= DisplaySettingsSnapshot.blackoutBrightnessThreshold {
+            return Self.defaultRestoredBrightness
+        }
+        return min(max(saved, 0.05), 1.0)
     }
 
     func setSelectedColorProfile(_ profileID: String) {
@@ -242,6 +348,12 @@ final class AppModel: ObservableObject {
         }
         lastDisplaySettingsCheck = now
         let updated = readDisplaySettings(manualDisplayID, refreshCatalog)
+        if selectedDisplay?.isBuiltin == true,
+           updated.supportsBrightness,
+           let brightness = updated.brightness,
+           brightness > DisplaySettingsSnapshot.blackoutBrightnessThreshold {
+            defaults.removeObject(forKey: Self.savedBuiltinAutoBrightnessKey)
+        }
         if updated != selectedDisplaySettings {
             selectedDisplaySettings = updated
         }
@@ -372,12 +484,84 @@ final class AppModel: ObservableObject {
         }
     }
 
+    func setDisplayUsage(_ usage: DisplayUsage) {
+        guard !isArranging, !isChangingDisplays else { return }
+        let targetID = manualDisplayID
+        refresh()
+        guard let topology, let target = selectedDisplay, target.id == targetID else {
+            notice = "显示器状态已改变，请重新选择目标屏幕。"
+            return
+        }
+        guard topology.usage(for: target.id) != usage else { return }
+
+        switch usage {
+        case .main:
+            setMainDisplay(target.id)
+        case .extended:
+            if target.id == topology.mainID {
+                guard let fallbackMain = topology.independentDisplays.first(where: { $0.id != target.id }) else {
+                    notice = "暂无其他独立显示器可接管主屏。"
+                    return
+                }
+                setMainDisplay(fallbackMain.id)
+            } else {
+                setDisplayMode(.extended)
+            }
+        case .mirror(let sourceID):
+            if target.id != topology.mainID && sourceID == topology.mainID {
+                setDisplayMode(.mirrored)
+                return
+            }
+            if let error = topology.mirrorSourceChangeError(displayID: target.id, sourceID: sourceID) {
+                notice = error
+                return
+            }
+            let expectsMainChange = target.id == topology.mainID
+            pendingDisplayModeChange = PendingDisplayModeChange(
+                displayID: target.id,
+                mirrorSourceID: sourceID,
+                deadline: uptime() + 5,
+                expectsMainChange: expectsMainChange
+            )
+            invalidateAutomation()
+            displayCycle.reset()
+            notice = "正在切换显示用途…"
+            if let error = applyMirrorSource(topology, target.id, sourceID) {
+                pendingDisplayModeChange = nil
+                refresh()
+                notice = error
+            } else {
+                refresh()
+            }
+        case .stopMirroring:
+            let mirrors = topology.mirrors(of: target.id)
+            guard let firstMirror = mirrors.first else { return }
+            pendingDisplayModeChange = PendingDisplayModeChange(
+                displayID: firstMirror.id,
+                mirrorSourceID: nil,
+                deadline: uptime() + 5
+            )
+            invalidateAutomation()
+            displayCycle.reset()
+            notice = "正在停止镜像…"
+            if let error = applyStopMirroring(topology, target.id) {
+                pendingDisplayModeChange = nil
+                refresh()
+                notice = error
+            } else {
+                refresh()
+            }
+        }
+    }
+
     private func refreshPendingModeChange() {
         guard let pending = pendingDisplayModeChange else { return }
         let message: String
         if let topology, pending.isApplied(to: topology) {
-            message = "显示模式已切换为\(pending.mirrorSourceID == nil ? "扩展" : "复制")"
-        } else if let topology, !topology.secondaries.contains(where: { $0.id == pending.displayID }) {
+            message = "显示模式已切换为\(pending.mirrorSourceID == nil ? "扩展" : "镜像")"
+        } else if let topology, topology.display(for: pending.displayID) == nil {
+            message = "目标副屏已断开或变为主屏，请重新选择。"
+        } else if let topology, !pending.expectsMainChange, topology.mainID == pending.displayID {
             message = "目标副屏已断开或变为主屏，请重新选择。"
         } else if uptime() >= pending.deadline {
             message = "未确认显示模式切换成功，请检查系统显示器设置后重试。"
@@ -452,6 +636,18 @@ final class AppModel: ObservableObject {
     }
     func openPrivacy() {
         if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_ListenEvent") { NSWorkspace.shared.open(url) }
+    }
+    func openDisplaySettings() {
+        let candidates = [
+            "x-apple.systempreferences:com.apple.Displays-Settings.extension",
+            "x-apple.systempreferences:com.apple.preference.displays"
+        ]
+        for raw in candidates {
+            if let url = URL(string: raw), NSWorkspace.shared.open(url) {
+                return
+            }
+        }
+        notice = "无法打开系统显示器设置。"
     }
     func requestScreenCapturePermission() {
         _ = CGRequestScreenCaptureAccess()
